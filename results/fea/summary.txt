@@ -1,0 +1,53 @@
+Structural cases: 28, limit load factors +6 / -3, FoS 1.5, MTOW 20.0 kg, CG x 0.755 m
+Alpha iterated in VSPAERO (wing only) until n_limit = Fz / W is within 0.01 of the target; alpha capped at +-12 deg (alpha_capped True: n_limit falls short of the target). n_ult = n_limit x FoS from inertia relief.
+Structure 2.629 kg, non-structural 17.371 kg on fuselage stations x-0.12:1.28kg, x0.05:1.31kg, x0.20:1.34kg, x0.35:1.37kg, x0.76:1.45kg, x0.56:1.41kg, x0.84:1.47kg, x1.02:1.51kg, x1.15:1.53kg, x1.22:1.55kg, x1.29:1.56kg, x1.38:1.58kg
+Ties to fuselage: 1204 nodes (surface gap median 2.68 mm, max 12.38 mm); 282 sliver skin elements replaced by 489 interpolation constraints; supports (3-2-1, inertia relief): node 21352 (0.479, -0.0, -0.07) dof (1, 2, 3), node 21592 (1.033, 0.0, -0.07) dof (2, 3), node 21287 (0.479, 0.07, 0.0) dof (3,)
+Failure index: Tsai-Wu strength ratio inverse for plies, max(shear/S, tension/Xt, compression/Xc) for core, axial/allowable for beams; FI >= 1 fails at ultimate load (FoS included).
+Shell elements with height < 0.5 x laminate thickness (4 elements, mostly web ends and rib/spar crossings) are excluded from FI; max_FI_raw includes them.
+
+            case  vspaero_mach   alpha  alpha_capped  n_limit  vspaero_Fz_N  applied_aero_Fz_N   n_ult  wing_tip_dz_mm  max_U_mm  max_FI     max_FI_group  max_FI_face  max_FI_core  max_FI_beam  max_FI_raw  reaction_max_N
+     M0.1_n+6_h0           0.1    12.0          True    0.938        183.96             275.94   1.407            3.08      3.14  0.1259  Wing:Spar_c0.40       0.1259       0.0769       0.0282      0.1259           9.087
+     M0.1_n-3_h0           0.1   -12.0          True   -0.854       -167.48            -251.22  -1.281           -2.87      2.93  0.1183  Wing:Spar_c0.40       0.1183       0.0729        0.025      0.1183           8.504
+ M0.2_n+6_h1.375           0.2    12.0          True     3.19        625.64             938.46   4.785           10.45     10.66  0.4277  Wing:Spar_c0.40       0.4277       0.2613        0.096      0.4277          30.835
+ M0.2_n-3_h1.375           0.2   -12.0          True   -2.905       -569.69            -854.54  -4.357           -9.76      9.96  0.4023  Wing:Spar_c0.40       0.4023       0.2481       0.0851      0.4023          28.868
+  M0.3_n+6_h2.75           0.3  11.803         False    5.997        1176.2             1764.3   8.995            19.6     19.98  0.8027  Wing:Spar_c0.40       0.8027       0.4903       0.1803      0.8027          57.703
+  M0.3_n-3_h2.75           0.3  -6.637         False   -2.999       -588.11            -882.17  -4.498          -10.26     10.46  0.4232  Wing:Spar_c0.40       0.4232       0.2609       0.0892      0.4232          30.253
+ M0.4_n+6_h4.125           0.4   7.596         False    5.999        1176.6             1764.9   8.999           18.86     19.22  0.7779  Wing:Spar_c0.40       0.7779       0.4755       0.1766      0.7779          54.821
+ M0.4_n-3_h4.125           0.4  -4.577         False     -3.0       -588.39            -882.58    -4.5          -10.54     10.75  0.4347  Wing:Spar_c0.40       0.4347        0.268       0.0911      0.4347          31.181
+   M0.5_n+6_h5.5           0.5   5.618         False      6.0       1176.83            1765.24     9.0            18.4     18.75  0.7624  Wing:Spar_c0.40       0.7624       0.4661       0.1743      0.7624          53.061
+   M0.5_n-3_h5.5           0.5  -3.586         False   -2.992       -586.82            -880.23  -4.488          -10.77     10.98  0.4441  Wing:Spar_c0.40       0.4441       0.2737       0.0926      0.4441          31.893
+ M0.6_n+6_h6.875           0.6   4.546         False      6.0       1176.85            1765.28     9.0           17.95     18.28  0.7476  Wing:Spar_c0.40       0.7476       0.4573       0.1722      0.7476          51.217
+ M0.6_n-3_h6.875           0.6  -3.054         False   -2.994        -587.2            -880.79  -4.491          -10.94     11.15  0.4521  Wing:Spar_c0.40       0.4521       0.2786        0.094      0.4521          32.354
+  M0.7_n+6_h8.25           0.7   3.914         False    5.991       1175.04            1762.55   8.987            17.4     17.73    0.73  Wing:Spar_c0.40         0.73       0.4467       0.1697        0.73          49.026
+  M0.7_n-3_h8.25           0.7  -2.739         False   -2.995       -587.36            -881.04  -4.492          -11.05     11.26  0.4578  Wing:Spar_c0.40       0.4578       0.2822        0.095      0.4578          32.585
+ M0.8_n+6_h9.625           0.8    3.54         False    5.993       1175.41            1763.11   8.989            16.9     17.24   0.716  Wing:Spar_c0.40        0.716       0.4385        0.168       0.716          46.718
+ M0.8_n-3_h9.625           0.8  -2.548         False   -2.995        -587.5            -881.25  -4.493          -11.04     11.24  0.4602  Wing:Spar_c0.40       0.4602       0.2837       0.0956      0.4602          32.271
+    M0.9_n+6_h11           0.9   3.317         False    5.993       1175.52            1763.27    8.99           15.96     16.33  0.6894  Wing:Spar_c0.40       0.6894       0.4227       0.1648      0.6894          42.513
+    M0.9_n-3_h11           0.9  -2.428         False   -2.996       -587.55            -881.32  -4.493          -10.84     11.05  0.4575  Wing:Spar_c0.40       0.4575       0.2822       0.0956      0.4575          31.181
+    M1.1_n+6_h11           1.1   1.698         False    5.998       1176.43            1764.65   8.997           16.91     17.33  0.7405  Wing:Spar_c0.40       0.7405       0.4532       0.1714      0.7405          46.024
+    M1.1_n-3_h11           1.1  -1.629         False   -3.003        -588.9            -883.35  -4.504          -14.13      14.4  0.5803  Wing:Spar_c0.40       0.5803       0.3564       0.1125      0.5803          43.726
+    M1.2_n+6_h11          1.17   1.282         False      6.0       1176.88            1765.32   9.001           21.91     22.49  0.8797  Wing:Spar_c0.40       0.8797       0.5355       0.1892      0.8797          69.893
+    M1.2_n-3_h11          1.17  -1.458         False   -3.003       -589.06            -883.58  -4.505          -16.35     16.84   0.643  Wing:Spar_c0.40        0.643       0.3939       0.1207       0.643          54.154
+M1.3_n+6_h12.333           1.3   1.415         False    6.003       1177.34            1766.02   9.004           24.02     24.74  0.9484  Wing:Spar_c0.40       0.9484       0.5764       0.1995      0.9484          78.752
+M1.3_n-3_h12.333           1.3  -1.551         False   -3.004       -589.12            -883.68  -4.506          -17.43     17.98  0.7042         Wing:Rib       0.7042       0.4131       0.1252      0.7042          59.033
+M1.4_n+6_h13.667           1.4   1.585         False    6.002       1177.22            1765.82   9.003           24.42     25.15  0.9628  Wing:Spar_c0.40       0.9628       0.5849        0.202      0.9628          80.167
+M1.4_n-3_h13.667           1.4  -1.656         False     -3.0       -588.35            -882.52    -4.5          -17.21     17.77  0.6971         Wing:Rib       0.6971       0.4084       0.1237      0.6971          58.172
+    M1.5_n+6_h15           1.5     1.8         False    5.998       1176.49            1764.74   8.998           24.76     25.49  0.9756  Wing:Spar_c0.40       0.9756       0.5926       0.2042      0.9756          81.213
+    M1.5_n-3_h15           1.5  -1.781         False     -3.0       -588.32            -882.48  -4.499          -16.97     17.49  0.6838         Wing:Rib       0.6838       0.4027       0.1225      0.6838          57.188
+
+Critical case per group
+  Wing:Skin                    FI   0.6452  (M1.5_n+6_h15)
+  Wing:Spar_c0.20              FI   0.4213  (M1.5_n+6_h15)
+  Wing:Spar_c0.40              FI   0.9756  (M1.5_n+6_h15)
+  Wing:Spar_c0.68              FI   0.7452  (M1.5_n+6_h15)
+  Wing:Hinge_Web               FI   0.2226  (M1.5_n+6_h15)
+  Wing:Rib                     FI   0.9652  (M1.5_n+6_h15)
+  Fuselage:Skin                FI   0.3177  (M1.5_n+6_h15)
+  Fuselage:Bulkhead            FI   0.4163  (M1.5_n+6_h15)
+  Fin:Skin                     FI   0.0979  (M1.5_n+6_h15)
+  Fin:Fin_Spar_c0.30           FI   0.0448  (M1.5_n+6_h15)
+  Fin:Fin_Spar_c0.60           FI   0.0120  (M1.5_n+6_h15)
+  Fin:Fin_Rib                  FI   0.0218  (M1.5_n+6_h15)
+  Fuselage:Frame               FI   0.2042  (M1.5_n+6_h15)
+  Fuselage:Longerons           FI   0.0432  (M0.3_n+6_h2.75)
+Overall worst: M1.5_n+6_h15 FI 0.9756 in Wing:Spar_c0.40 at [0.867, -0.311, 0.01]
