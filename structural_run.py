@@ -18,8 +18,7 @@ from matplotlib.collections import LineCollection, PolyCollection
 
 import structure_model as sm
 
-REPO = os.path.dirname(sm.HERE)
-CFD_CSV = os.path.join(REPO, "0-results", "3-detail-design", "results.csv")
+CFD_CSV = os.path.join(sm.HERE, "input.csv")  # flight conditions: columns "Mach" and "Altitude [m]"
 CCX = os.environ.get("CCX", r"C:\Users\kprah\calculix\Library\bin\ccx.exe")
 CCX_PATH = [os.path.join(os.path.dirname(os.path.dirname(CCX)), "mingw-w64", "bin"), os.path.dirname(CCX)]
 
