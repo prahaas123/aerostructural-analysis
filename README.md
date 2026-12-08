@@ -58,4 +58,3 @@ Results are cached by case. A rerun only solves cases that are missing, or whose
 
 - **Loads:** the fin carries no aero load (side-slip and rudder cases are not modelled), and VSPAERO is linear (no shock or separation effects).
 - **Not checked:** buckling of skins and webs, and joint and fastener strength. Stresses at the wing-fuselage ties are local and depend on how the joint is idealised.
-- **Spar_x1.15:** removed from the wing; it had essentially no depth at the inner trailing edge.
