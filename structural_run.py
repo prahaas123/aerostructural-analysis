@@ -1314,13 +1314,24 @@ def main():
     summary_plots(rows, out)
     vn_plot(rows, low_fz, aero.weight, rcfg, conds, out)
     if args.plots != "none":
-        pick = rows if args.plots == "all" else sorted(rows, key=lambda r: -r["max_FI"])[:3]
+        cases_out = os.path.join(out, "cases")
+        if os.path.isdir(cases_out):
+            shutil.rmtree(cases_out)
+        if args.plots == "all":
+            pick = rows
+        else:
+            pick = []
+            for m in dict.fromkeys(r["maneuver"] for r in rows):
+                mrows = sorted((r for r in rows if r["maneuver"] == m), key=lambda r: -r["max_FI"])
+                crit = [r for r in mrows if r["max_FI"] >= 1.0]
+                pick.extend(crit[:3] or mrows[:1])
+        umax = max(x["max_U_mm"] for x in rows) / 1e3
         for r in pick:
             c = next(c for c in cases if c["name"] == r["case"])
             with np.load(os.path.join(fea_dir, "cases", c["name"], "result.npz")) as npz_data:
                 data = dict(npz_data)
-            case_dir = os.path.join(out, "cases", c["name"])
-            case_plots(fe, c, r, data, case_dir, max(x["max_U_mm"] for x in rows) / 1e3)
+            case_dir = os.path.join(cases_out, c["name"])
+            case_plots(fe, c, r, data, case_dir, umax)
             write_vtu(fe, groups, data, os.path.join(case_dir, f"{c['name']}.vtu"))
     print(f"results in {out}")
 
