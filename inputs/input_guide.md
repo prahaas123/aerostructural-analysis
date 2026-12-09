@@ -65,6 +65,8 @@ Path to the OML-only OpenVSP `.vsp3` file (relative to `inputs.json`, or absolut
 | `fos` | Yes | — | Factor of safety from limit to ultimate load (typically `1.5`). |
 | `alpha_max_deg` | Yes | — | Maximum ±angle of attack in degrees for trim and stall-line capping on the V-n diagram. |
 | `alpha_start_deg` | Optional | `[0.0, 2.0]` | Two starting angles of attack (deg) used by the secant trim solver. |
+| `roll` | Optional | `null` | Asymmetric rolling maneuver using an `SS_CONTROL` subsurface (`elevon`, `aileron`, `elevator`, or `rudder`) in `model.vsp3`: `{ "surface": "elevon", "load_factors": [0.0, 4.0], "deflection_deg": 15.0 }` or `"deflection_schedule": [[mach, deg], ...]`. |
+| `pitch_check` | Optional | `null` | Longitudinal pitch-check maneuver using an `SS_CONTROL` subsurface: `{ "surface": "elevon", "deflection_max_deg": 25.0, "cases": [{ "name": "pitch_up", "n": 1.0, "q_dot_rad_s2": 10.0 }] }` (each case accepts `q_dot_rad_s2` or fixed `deflection_deg`). |
 
 ---
 

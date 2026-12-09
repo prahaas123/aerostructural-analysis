@@ -90,8 +90,7 @@ def report(model, mtow=None):
             lay = " / ".join(f"{n} {1e3 * t:.2f}mm@{th:g}" for n, t, th in p["layers"])
             rows.append([name, f"{model.areal_mass(name):.3f} kg/m2", lay])
         else:
-            rows.append([name, f"{model.beam_area(name) * model.materials[p['material']]['rho']:.4f} kg/m",
-                         format_beam_def(p)])
+            rows.append([name, f"{model.beam_linear_mass(name):.4f} kg/m", format_beam_def(p)])
     out += ["Layups", sm.format_table(rows, ["property", "mass", "definition"], left=(0, 2)), ""]
     return "\n".join(out)
 
@@ -107,7 +106,8 @@ def main():
     a = ap.parse_args()
     cfg = bs.load_inputs(a.inputs) if (a.vsp3 is None or a.mtow is None) and os.path.isfile(a.inputs) else None
     mtow = a.mtow if a.mtow is not None else (cfg.get("aircraft", {}).get("mtow_kg") if cfg else None)
-    model = sm.Model(a.vsp3, force_mesh=a.remesh, inputs_path=a.inputs, force_build=a.rebuild, cfg=cfg)
+    vsp3 = a.vsp3 if a.vsp3 is not None else bs.ensure_built(a.inputs, sm.DEFAULT_VSP3, force=a.rebuild, cfg=cfg)
+    model = sm.Model(vsp3, force_mesh=a.remesh)
     text = report(model, mtow)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w") as f:

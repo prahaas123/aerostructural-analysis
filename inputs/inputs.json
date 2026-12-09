@@ -19,7 +19,6 @@
     "roll": {
       "surface": "elevon",
       "load_factors": [0.0, 4.0],
-      "deflection_deg": 15.0,
       "deflection_schedule": [[0.4, 20.0], [0.9, 12.0], [1.5, 8.0]]
     },
     "pitch_check": {
@@ -64,14 +63,6 @@
       "nu12": 0.05, "nu13": 0.30, "nu23": 0.30,
       "failure": { "criterion": "tsai_wu", "Xt_MPa": 600, "Xc_MPa": 570, "Yt_MPa": 600, "Yc_MPa": 570, "S_MPa": 90 }
     },
-    "CF_UD": {
-      "type": "orthotropic",
-      "rho_kg_m3": 1550,
-      "E1_MPa": 125000, "E2_MPa": 8500, "E3_MPa": 8500,
-      "G12_MPa": 4500, "G13_MPa": 4500, "G23_MPa": 3000,
-      "nu12": 0.30, "nu13": 0.30, "nu23": 0.45,
-      "failure": { "criterion": "tsai_wu", "Xt_MPa": 2000, "Xc_MPa": 1200, "Yt_MPa": 50, "Yc_MPa": 200, "S_MPa": 80 }
-    },
     "Foam_PMI_71": {
       "type": "isotropic",
       "rho_kg_m3": 75,
@@ -92,13 +83,6 @@
       "E_MPa": 55000,
       "nu": 0.10,
       "failure": { "criterion": "axial", "Xt_MPa": 600, "Xc_MPa": 570 }
-    },
-    "Al_7075_T6": {
-      "type": "isotropic",
-      "rho_kg_m3": 2810,
-      "E_MPa": 71700,
-      "nu": 0.33,
-      "failure": { "criterion": "von_mises", "Xt_MPa": 503, "Xc_MPa": 503 }
     }
   },
 
@@ -194,51 +178,6 @@
       "material": "CF_Woven_Beam",
       "height_mm": 12.0,
       "width_mm": 2.0
-    },
-
-    "Example_Al_Sheet": {
-      "kind": "shell",
-      "material": "Al_7075_T6",
-      "t_mm": 1.0
-    },
-    "Example_Spar_Cap": {
-      "kind": "beam",
-      "shape": "rect",
-      "material": "CF_Pultruded",
-      "height_mm": 2.0,
-      "width_mm": 12.0
-    },
-    "Example_IBeam_Spar": {
-      "kind": "i_beam",
-      "web": "Wing_Spar_Heavy",
-      "cap": "Example_Spar_Cap"
-    },
-    "Example_CChannel_Rib": {
-      "kind": "c_channel",
-      "web": "Wing_Rib_Heavy",
-      "cap": "Example_Spar_Cap"
-    },
-    "Example_Tube_Beam": {
-      "kind": "beam",
-      "shape": "pipe",
-      "material": "CF_Pultruded",
-      "outer_radius_mm": 8.0,
-      "wall_mm": 1.5
-    },
-    "Example_Box_Beam": {
-      "kind": "beam",
-      "shape": "box",
-      "material": "Al_7075_T6",
-      "height_mm": 15.0,
-      "width_mm": 10.0,
-      "t_flange_mm": 1.5,
-      "t_web_mm": 1.5
-    },
-    "Example_Rod_Beam": {
-      "kind": "beam",
-      "shape": "circ",
-      "material": "CF_Pultruded",
-      "radius_mm": 4.0
     }
   },
 

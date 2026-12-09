@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import numpy as np
 
@@ -11,7 +12,6 @@ DEFAULT_INPUTS = os.path.join(HERE, "inputs", "inputs.json")
 WORK = os.path.join(HERE, "work")
 DEFAULT_VSP3 = os.path.join(WORK, "model_structure.vsp3")
 RESULTS = os.path.join(HERE, "results")
-BUILD_VERSION = 2
 MESH_VERSION = 2
 
 _vsp = None
@@ -36,6 +36,12 @@ def write_json(path, data):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w") as f:
         json.dump(data, f, indent=1)
+
+
+def reset_dir(path):
+    if os.path.isdir(path):
+        shutil.rmtree(path)
+    os.makedirs(path)
 
 
 def parms(cont):
@@ -112,7 +118,11 @@ def read_definitions():
             for part in v.GetFeaPartIDVec(sid)}
         structs.append(dict(name=v.GetFeaStructNameByID(sid), id=sid, geom=v.GetGeomName(v.GetFeaStructParentGeomID(sid)),
                             parts=parts))
-    return dict(materials=mats, properties={p["name"]: p for p in props.values()}, structures=structs)
+    return dict(
+        materials=mats,
+        properties={p["name"]: {k: v for k, v in p.items() if k != "name"} for p in props.values()},
+        structures=structs,
+    )
 
 
 def file_md5(path):
@@ -123,27 +133,7 @@ def file_md5(path):
     return h.hexdigest()
 
 
-def ensure_built(inputs_path=DEFAULT_INPUTS, out_path=DEFAULT_VSP3, force=False, model_override=None, cfg=None):
-    import build_structure as bs
-    cfg = bs.load_inputs(inputs_path) if cfg is None else cfg
-    model_path = os.path.abspath(model_override) if model_override else cfg["_model_path"]
-    if not os.path.isfile(model_path):
-        raise SystemExit(f"OML model file not found: {model_path}")
-    out_path = os.path.abspath(out_path)
-    manifest = os.path.join(os.path.dirname(out_path), "build_manifest.json")
-    key = f"{file_md5(inputs_path)}-{file_md5(model_path)}-{BUILD_VERSION}"
-    if not force and os.path.isfile(out_path) and os.path.isfile(manifest):
-        m = read_json(manifest)
-        if m.get("key") == key and os.path.abspath(m.get("out", "")) == out_path:
-            return out_path
-    bs.build(inputs_path, out_path, model_override=model_override, cfg=cfg)
-    write_json(manifest, dict(key=key, inputs=os.path.abspath(inputs_path), model=model_path, out=out_path))
-    return out_path
-
-
-def mesh(vsp3=None, force=False, inputs_path=DEFAULT_INPUTS, force_build=False, cfg=None):
-    if vsp3 is None:
-        vsp3 = ensure_built(inputs_path, DEFAULT_VSP3, force=force_build, cfg=cfg)
+def mesh(vsp3=DEFAULT_VSP3, force=False):
     d = os.path.join(WORK, "mesh")
     manifest = os.path.join(d, "manifest.json")
     key = f"{file_md5(vsp3)}-{MESH_VERSION}"
@@ -158,15 +148,16 @@ def mesh(vsp3=None, force=False, inputs_path=DEFAULT_INPUTS, force_build=False, 
     set_parms(v.FindContainer("Vehicle", 0), StructModelUnit=v.LEN_M, StructUnit=v.SI_UNIT)
     defs = read_definitions()
     for s in defs["structures"]:
-        g = v.GetFeaStructParentGeomID(s["id"])
-        i = v.GetFeaStructIndex(s["id"])
-        set_parms(s["id"], HighOrderElementFlag=1, ConvertToQuadsFlag=0)
+        sid = s.pop("id")
+        g = v.GetFeaStructParentGeomID(sid)
+        i = v.GetFeaStructIndex(sid)
+        set_parms(sid, HighOrderElementFlag=1, ConvertToQuadsFlag=0)
         s["inp"] = os.path.join(d, f"{s['name']}.inp")
         if os.path.exists(s["inp"]):
             os.remove(s["inp"])
         v.SetFeaMeshFileName(g, i, v.FEA_CALCULIX_FILE_NAME, s["inp"])
         print(f"meshing {s['name']} ...", flush=True)
-        v.ComputeFeaMesh(s["id"], v.FEA_CALCULIX_FILE_NAME)
+        v.ComputeFeaMesh(sid, v.FEA_CALCULIX_FILE_NAME)
         if not os.path.isfile(s["inp"]):
             raise SystemExit(f"OpenVSP did not mesh {s['name']}")
     defs["key"] = key
@@ -202,8 +193,8 @@ def parse_inp(path):
 
 
 class Model:
-    def __init__(self, vsp3=None, force_mesh=False, inputs_path=DEFAULT_INPUTS, force_build=False, cfg=None):
-        self.defs = mesh(vsp3, force_mesh, inputs_path=inputs_path, force_build=force_build, cfg=cfg)
+    def __init__(self, vsp3=DEFAULT_VSP3, force_mesh=False):
+        self.defs = mesh(vsp3, force_mesh)
         self.materials = self.defs["materials"]
         self.properties = self.defs["properties"]
         xyz, shells, beams = [], [], []
@@ -253,7 +244,7 @@ class Model:
         self.beam_length = np.linalg.norm(t, axis=1)
         self.beam_dir = t / np.maximum(self.beam_length, 1e-30)[:, None]
         self.beam_centroid = b[:, 1]
-        bm = {p: self.beam_area(p) * self.materials[self.properties[p]["material"]]["rho"] for p in set(self.beam_prop)}
+        bm = {p: self.beam_linear_mass(p) for p in set(self.beam_prop)}
         self.beam_mass = self.beam_length * np.array([bm[p] for p in self.beam_prop], dtype=float)
 
     def areal_mass(self, prop):
@@ -262,18 +253,9 @@ class Model:
     def thickness(self, prop):
         return sum(t for _, t, _ in self.properties[prop]["layers"])
 
-    def beam_area(self, prop):
+    def beam_linear_mass(self, prop):
         p = self.properties[prop]
-        d = p["dims"]
-        if p["section"] == "RECT":
-            return d[0] * d[1]
-        if p["section"] == "CIRC":
-            return np.pi * d[0] ** 2
-        if p["section"] == "PIPE":
-            return np.pi * (d[0] ** 2 - d[1] ** 2)
-        if p["section"] == "BOX":
-            return d[0] * d[1] - (d[0] - 2.0 * d[3]) * (d[1] - 2.0 * d[2])
-        return p["area"]
+        return p["area"] * self.materials[p["material"]]["rho"]
 
     def element_groups(self):
         cache = {}

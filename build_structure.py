@@ -6,6 +6,7 @@ import numpy as np
 
 import structure_model as sm
 
+BUILD_VERSION = 2
 LIFTING_TYPES = {"wing", "htail", "vtail", "canard"}
 BODY_TYPES = {"fuselage", "boom", "pod"}
 CONTROL_SURFACES = {"elevon", "aileron", "elevator", "rudder"}
@@ -26,6 +27,21 @@ def struct_name_for(body_key):
     return STRUCT_NAMES.get(body_key, f"{sanitize(body_key).capitalize()}_Structure")
 
 
+def active_bodies(cfg):
+    return {k: v for k, v in cfg["bodies"].items() if v is not None}
+
+
+def box_thicknesses(s):
+    return s.get("t_flange_mm", s.get("wall_mm", 0)), s.get("t_web_mm", s.get("wall_mm", 0))
+
+
+def resolve_model_path(cfg, model_override=None):
+    model_path = os.path.abspath(model_override) if model_override else cfg["_model_path"]
+    if not os.path.isfile(model_path):
+        raise SystemExit(f"OML model file not found: {model_path}")
+    return model_path
+
+
 def load_inputs(path=sm.DEFAULT_INPUTS):
     path = os.path.abspath(path)
     cfg = sm.read_json(path)
@@ -37,6 +53,21 @@ def load_inputs(path=sm.DEFAULT_INPUTS):
     return cfg
 
 
+def ensure_built(inputs_path=sm.DEFAULT_INPUTS, out_path=sm.DEFAULT_VSP3, force=False, cfg=None):
+    cfg = load_inputs(inputs_path) if cfg is None else cfg
+    model_path = resolve_model_path(cfg)
+    out_path = os.path.abspath(out_path)
+    manifest = os.path.join(os.path.dirname(out_path), "build_manifest.json")
+    key = f"{sm.file_md5(inputs_path)}-{sm.file_md5(model_path)}-{BUILD_VERSION}"
+    if not force and os.path.isfile(out_path) and os.path.isfile(manifest):
+        m = sm.read_json(manifest)
+        if m.get("key") == key and os.path.abspath(m.get("out", "")) == out_path:
+            return out_path
+    build(inputs_path, out_path, cfg=cfg)
+    sm.write_json(manifest, dict(key=key, inputs=os.path.abspath(inputs_path), model=model_path, out=out_path))
+    return out_path
+
+
 def validate_inputs(cfg):
     def req(cond, msg):
         if not cond:
@@ -45,7 +76,7 @@ def validate_inputs(cfg):
     for key in ("model", "bodies", "materials", "sections", "structures"):
         req(key in cfg, f"inputs.json missing required top-level key '{key}'")
 
-    bodies = {k: v for k, v in cfg["bodies"].items() if v is not None}
+    bodies = active_bodies(cfg)
     req(bodies, "inputs.json must define at least one non-null entry in 'bodies'")
 
     for b, info in bodies.items():
@@ -88,7 +119,7 @@ def validate_inputs(cfg):
                 req(r > 0 and 0 < w < r, f"pipe beam '{name}' requires 0 < wall_mm < outer_radius_mm")
             elif shape == "box":
                 h, b = s.get("height_mm", 0), s.get("width_mm", 0)
-                tf, tw = s.get("t_flange_mm", s.get("wall_mm", 0)), s.get("t_web_mm", s.get("wall_mm", 0))
+                tf, tw = box_thicknesses(s)
                 req(h > 0 and b > 0 and tf > 0 and tw > 0 and 2 * tf < h and 2 * tw < b, f"box beam '{name}' has invalid dimensions")
             else:
                 raise SystemExit(f"beam section '{name}' has unsupported shape '{shape}'")
@@ -105,61 +136,31 @@ def validate_inputs(cfg):
             req(secs[sec_name]["kind"] in allow_kinds,
                 f"{ctx}: section '{sec_name}' has kind '{secs[sec_name]['kind']}', expected one of {sorted(allow_kinds)}")
 
+    def check_part_sec(obj, ctx, default_sec=None):
+        check_sec(obj.get("section", default_sec), f"{ctx}.section" if default_sec is None else ctx)
+        if obj.get("cap"):
+            check_sec(obj["cap"], f"{ctx}.cap", {"beam"})
+
     def check_group(grp, ctx):
         if not grp:
             return
         if "section" in grp or grp.get("count"):
-            check_sec(grp.get("section"), f"{ctx}.section")
-        if grp.get("cap"):
-            check_sec(grp["cap"], f"{ctx}.cap", {"beam"})
+            check_part_sec(grp, ctx)
         for i, item in enumerate(grp.get("stations") or []):
-            check_sec(item.get("section", grp.get("section")), f"{ctx}.stations[{i}]")
-            if item.get("cap"):
-                check_sec(item["cap"], f"{ctx}.stations[{i}].cap", {"beam"})
+            check_part_sec(item, f"{ctx}.stations[{i}]", grp.get("section"))
 
     for b, info in bodies.items():
         st = cfg["structures"][b]
         check_sec(st.get("skin"), f"{b}.skin", {"shell", "laminate"})
         if info["type"] in LIFTING_TYPES:
             for sp in st.get("spars") or []:
-                sctx = f"{b}.spars.{sp.get('name', '?')}"
-                check_sec(sp.get("section"), sctx)
-                if sp.get("cap"):
-                    check_sec(sp["cap"], f"{sctx}.cap", {"beam"})
+                check_part_sec(sp, f"{b}.spars.{sp.get('name', '?')}")
             check_group(st.get("ribs"), f"{b}.ribs")
         else:
             for group in ("bulkheads", "frames"):
                 check_group(st.get(group), f"{b}.{group}")
-            longs = st.get("longerons")
-            if longs:
-                check_sec(longs.get("section"), f"{b}.longerons.section")
-                if longs.get("cap"):
-                    check_sec(longs["cap"], f"{b}.longerons.cap", {"beam"})
-
-    loads = cfg.get("loads") or {}
-    roll_cfg = loads.get("roll")
-    if roll_cfg is not None:
-        surf = str(roll_cfg.get("surface", "")).strip().lower()
-        req(surf in CONTROL_SURFACES, f"loads.roll.surface must be one of {sorted(CONTROL_SURFACES)}")
-        req(isinstance(roll_cfg.get("load_factors"), list) and len(roll_cfg["load_factors"]) > 0,
-            "loads.roll.load_factors must be a non-empty list")
-        sched = roll_cfg.get("deflection_schedule")
-        has_deg = isinstance(roll_cfg.get("deflection_deg"), (int, float))
-        has_sched = isinstance(sched, list) and len(sched) > 0 and all(
-            isinstance(pt, (list, tuple)) and len(pt) == 2 and all(isinstance(x, (int, float)) for x in pt) for pt in sched
-        )
-        req(has_deg or has_sched, "loads.roll requires numeric deflection_deg or non-empty [mach, deg] deflection_schedule")
-
-    pitch_cfg = loads.get("pitch_check")
-    if pitch_cfg is not None:
-        surf = str(pitch_cfg.get("surface", "")).strip().lower()
-        req(surf in CONTROL_SURFACES, f"loads.pitch_check.surface must be one of {sorted(CONTROL_SURFACES)}")
-        pcases = pitch_cfg.get("cases")
-        req(isinstance(pcases, list) and len(pcases) > 0, "loads.pitch_check.cases must be a non-empty list")
-        for i, pc in enumerate(pcases):
-            req(isinstance(pc.get("n"), (int, float)), f"loads.pitch_check.cases[{i}] requires numeric 'n'")
-            req(isinstance(pc.get("q_dot_rad_s2"), (int, float)) or isinstance(pc.get("deflection_deg"), (int, float)),
-                f"loads.pitch_check.cases[{i}] requires 'q_dot_rad_s2' or 'deflection_deg'")
+            if st.get("longerons"):
+                check_part_sec(st["longerons"], f"{b}.longerons")
 
 
 def _p3(vec):
@@ -351,8 +352,8 @@ def build_sections(secs_cfg, mat_ids):
                 kw = dict(CrossSectType=v.FEA_XSEC_PIPE, Dim1=r_out, Dim2=r_out - wall)
             elif shape == "box":
                 h, b = float(s["height_mm"]) * 1e-3, float(s["width_mm"]) * 1e-3
-                tf = float(s.get("t_flange_mm", s.get("wall_mm"))) * 1e-3
-                tw = float(s.get("t_web_mm", s.get("wall_mm"))) * 1e-3
+                tf_mm, tw_mm = box_thicknesses(s)
+                tf, tw = float(tf_mm) * 1e-3, float(tw_mm) * 1e-3
                 kw = dict(CrossSectType=v.FEA_XSEC_BOX, Dim1=h, Dim2=b, Dim3=tw, Dim4=tf, Dim5=tf, Dim6=tw)
             add_prop(v.FEA_BEAM, name, mat_ids[s["material"]], **kw)
     return prop_ids
@@ -400,6 +401,17 @@ def _init_struct(body_key, st_cfg, geom_id, prop_ids, cap_keys):
 
 def _uniform_range(count, a, b):
     return [0.5 * (a + b)] if count == 1 else list(np.linspace(a, b, count))
+
+
+def _expand_stations(cfg, default0, default1, abs_keys, rel_keys, rel_key, abs_to_rel, extra_keys=()):
+    items = []
+    if cfg.get("count"):
+        s0 = abs_to_rel(float(cfg[abs_keys[0]])) if abs_keys[0] in cfg else float(cfg.get(rel_keys[0], default0))
+        s1 = abs_to_rel(float(cfg[abs_keys[1]])) if abs_keys[1] in cfg else float(cfg.get(rel_keys[1], default1))
+        extra = {k: cfg[k] for k in extra_keys if k in cfg}
+        items.extend({rel_key: float(v), **extra} for v in _uniform_range(int(cfg["count"]), s0, s1))
+    items.extend(dict(st) for st in cfg.get("stations") or [])
+    return items
 
 
 def _add_poly_spar(geom_id, struct_idx, name, pts_ec):
@@ -479,14 +491,11 @@ def build_lifting_surface(body_key, body_info, st_cfg, geom_id, parent_gid, secs
         assign_section(pid, sp["section"], secs_cfg, prop_ids, skin_prop_id, sp.get("cap"))
 
     ribs_cfg = st_cfg.get("ribs") or {}
-    rib_items = []
-    if ribs_cfg.get("count"):
-        e0 = smap.eta_from_pos(float(ribs_cfg["pos_start_m"])) if "pos_start_m" in ribs_cfg else float(
-            ribs_cfg.get("eta_start", trim_eta if trim_eta is not None else 0.05))
-        e1 = smap.eta_from_pos(float(ribs_cfg["pos_end_m"])) if "pos_end_m" in ribs_cfg else float(ribs_cfg.get("eta_end", 0.95))
-        extra = {k: ribs_cfg[k] for k in ("x_over_c_start", "x_over_c_end", "angle_deg") if k in ribs_cfg}
-        rib_items.extend({"eta": float(e), **extra} for e in _uniform_range(int(ribs_cfg["count"]), e0, e1))
-    rib_items.extend(dict(item) for item in ribs_cfg.get("stations") or [])
+    rib_items = _expand_stations(
+        ribs_cfg, trim_eta if trim_eta is not None else 0.05, 0.95,
+        ("pos_start_m", "pos_end_m"), ("eta_start", "eta_end"), "eta", smap.eta_from_pos,
+        extra_keys=("x_over_c_start", "x_over_c_end", "angle_deg"),
+    )
 
     for item in rib_items:
         has_pos = "pos_m" in item
@@ -524,12 +533,10 @@ def build_body_structure(body_key, body_info, st_cfg, geom_id, secs_cfg, prop_id
     def add_slices(cfg, prefix):
         if not cfg:
             return 0
-        items = []
-        if cfg.get("count"):
-            f0 = (float(cfg["x_start_m"]) - x_min) / length if "x_start_m" in cfg else float(cfg.get("x_frac_start", 0.1))
-            f1 = (float(cfg["x_end_m"]) - x_min) / length if "x_end_m" in cfg else float(cfg.get("x_frac_end", 0.9))
-            items.extend({"x_frac": float(fr)} for fr in _uniform_range(int(cfg["count"]), f0, f1))
-        items.extend(dict(st) for st in cfg.get("stations") or [])
+        items = _expand_stations(
+            cfg, 0.1, 0.9, ("x_start_m", "x_end_m"), ("x_frac_start", "x_frac_end"), "x_frac",
+            lambda x: (x - x_min) / length,
+        )
 
         for item in items:
             if "x_m" in item:
@@ -588,9 +595,7 @@ def build_body_structure(body_key, body_info, st_cfg, geom_id, secs_cfg, prop_id
 
 def build(inputs_path=sm.DEFAULT_INPUTS, out_path=sm.DEFAULT_VSP3, model_override=None, cfg=None):
     cfg = load_inputs(inputs_path) if cfg is None else cfg
-    model_path = os.path.abspath(model_override) if model_override else cfg["_model_path"]
-    if not os.path.isfile(model_path):
-        raise SystemExit(f"OML model file not found: {model_path}")
+    model_path = resolve_model_path(cfg, model_override)
 
     v = sm.vsp()
     v.ClearVSPModel()
@@ -600,12 +605,11 @@ def build(inputs_path=sm.DEFAULT_INPUTS, out_path=sm.DEFAULT_VSP3, model_overrid
     sm.set_parms(v.FindContainer("Vehicle", 0), StructModelUnit=v.LEN_M, StructUnit=v.SI_UNIT)
 
     geom_map = {v.GetGeomName(g): g for g in v.FindGeoms()}
-    bodies = {k: info for k, info in cfg["bodies"].items() if info is not None}
+    bodies = active_bodies(cfg)
     for b, info in bodies.items():
         if info["geom"] not in geom_map:
             raise SystemExit(f"body '{b}' geom '{info['geom']}' not found in {model_path} (available: {', '.join(sorted(geom_map))})")
 
-    ctrl_surfs = set()
     for b, info in bodies.items():
         gid = geom_map[info["geom"]]
         for ss in v.GetSubSurfIDVec(gid):
@@ -616,19 +620,6 @@ def build(inputs_path=sm.DEFAULT_INPUTS, out_path=sm.DEFAULT_VSP3, model_overrid
                         f"body '{b}' control subsurface '{v.GetSubSurfName(gid, ss)}' is not allowed "
                         f"(allowed: {', '.join(sorted(CONTROL_SURFACES))})"
                     )
-                ctrl_surfs.add(sname)
-    loads = cfg.get("loads") or {}
-    for mname in ("roll", "pitch_check"):
-        mcfg = loads.get(mname)
-        if mcfg is not None:
-            surf = mcfg["surface"].strip().lower()
-            if surf not in ctrl_surfs:
-                raise SystemExit(
-                    f"loads.{mname}.surface '{mcfg['surface']}' not found as a pre-created SS_CONTROL subsurface "
-                    f"on active bodies in {model_path} (found: {', '.join(sorted(ctrl_surfs)) or 'none'})"
-                )
-    if ctrl_surfs and v.GetNumControlSurfaceGroups() == 0:
-        v.AutoGroupVSPAEROControlSurfaces()
 
     print(f"Building FEA structures from {os.path.basename(model_path)} + {os.path.basename(inputs_path)} ...", flush=True)
     mat_ids = build_materials(cfg["materials"])
