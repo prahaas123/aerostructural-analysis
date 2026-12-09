@@ -7,9 +7,8 @@ import os
 import re
 import shutil
 import subprocess
-import tempfile
 import time
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -177,170 +176,105 @@ def read_fem2d(path):
     return dict(centroid=X[tri].mean(axis=1), area=T[keep, 5], normal=T[keep, 6:9], dcp=D[keep])
 
 
-_aero_v = None
-
-
-def _aero_worker_init(vsp3, aero_geoms):
-    global _aero_v
-    os.environ["OMP_NUM_THREADS"] = "1"
-    vsp3 = os.path.abspath(vsp3)
-    with tempfile.TemporaryDirectory() as td:
-        old_tmp = {k: os.environ.get(k) for k in ("TEMP", "TMP")}
-        os.environ["TEMP"] = os.environ["TMP"] = td
-        try:
-            _aero_v = sm.vsp()
-        finally:
-            for k, val in old_tmp.items():
-                if val is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = val
-    _aero_v.ClearVSPModel()
-    _aero_v.ReadVSPFile(vsp3)
-    for g in _aero_v.FindGeoms():
-        _aero_v.SetSetFlag(g, 3, _aero_v.GetGeomName(g) in aero_geoms)
-
-
-def _aero_worker_run(c, alpha, name, d, cfg, pref):
-    v = _aero_v
-    if os.path.isdir(d):
-        shutil.rmtree(d)
-    os.makedirs(d, exist_ok=True)
-    t0 = time.time()
-    v.SetVSP3FileName(os.path.join(d, "aero.vsp3"))
-    v.SetAnalysisInputDefaults("VSPAEROComputeGeometry")
-    set_inputs("VSPAEROComputeGeometry", GeomSet=-1, ThinGeomSet=3)
-    v.ExecAnalysis("VSPAEROComputeGeometry")
-
-    machs = [round(c["mach"] + n, 4) for n in MACH_NUDGES]
-    if pref in machs:
-        machs.remove(pref)
-        machs.insert(0, pref)
-    fem2d = os.path.join(d, "aero.fem2d")
-    for mach in machs:
-        if abs(mach - 1.0) < 0.05:
-            continue
-        if os.path.exists(fem2d):
-            os.remove(fem2d)
-        v.SetAnalysisInputDefaults("VSPAEROSweep")
-        set_inputs("VSPAEROSweep", GeomSet=-1, ThinGeomSet=3, RefFlag=0,
-                   Sref=cfg["s_ref"], cref=cfg["c_ref"], bref=cfg["b_ref"], Xcg=cfg["cg_x"],
-                   MachStart=mach, MachNpts=1, Machref=mach, AlphaStart=alpha, AlphaNpts=1,
-                   BetaStart=0.0, BetaNpts=1, ReCref=c["re"], NCPU=1,
-                   WakeNumIter=1 if mach > 1 else 3, FixedWakeFlag=1 if mach > 1 else 0,
-                   RedirectFile=os.path.join(d, "vspaero.log"), **{"2DFEMFlag": 1})
-        v.ExecAnalysis("VSPAEROSweep")
-        try:
-            aero = read_fem2d(fem2d)
-        except (OSError, ValueError, StopIteration):
-            aero = None
-        if aero is not None and np.all(np.isfinite(aero["dcp"])):
-            break
-        print(f"  VSPAERO failed at Mach {mach} for {name}, nudging Mach", flush=True)
-    else:
-        raise RuntimeError(f"VSPAERO failed for {name} at every Mach nudge")
-    f = -(aero["dcp"] * aero["area"])[:, None] * aero["normal"]
-    np.savez(os.path.join(d, "aero.npz"), centroid=aero["centroid"], f=f, dcp=aero["dcp"])
-    res = dict(vsp_key=cfg["vsp_key"], mach_used=mach, fz_unit_q=float(f[:, 2].sum()),
-               seconds=round(time.time() - t0, 1))
-    sm.write_json(os.path.join(d, "aero.json"), res)
-    print(f"VSPAERO {name}: Mach {mach}, Fz {res['fz_unit_q'] * c['q']:9.1f} N, "
-          f"n {res['fz_unit_q'] * c['q'] / cfg['weight']:+.3f}, {res['seconds']} s", flush=True)
-    return res
-
-
 class Aero:
-    def __init__(self, vsp3, rcfg, rerun):
-        self.vsp3, self.rerun = vsp3, rerun
+    def __init__(self, vsp3, rcfg, threads, rerun):
+        self.vsp3, self.threads, self.rerun = vsp3, threads, rerun
+        self.cg_x = rcfg["cg_x"]
         self.weight = rcfg["mtow"] * G0
         self.aero_geoms = rcfg["aero_geoms"]
+        self.s_ref, self.c_ref, self.b_ref = rcfg["s_ref"], rcfg["c_ref"], rcfg["b_ref"]
         self.alpha_start, self.alpha_max = rcfg["alpha_start"], rcfg["alpha_max"]
-        vsp_key = (f"{sm.file_md5(vsp3)}|{','.join(self.aero_geoms)}|"
-                   f"{rcfg['s_ref']:.6g}|{rcfg['c_ref']:.6g}|{rcfg['b_ref']:.6g}")
-        self.cfg = dict(vsp_key=vsp_key, cg_x=rcfg["cg_x"], weight=self.weight,
-                        s_ref=rcfg["s_ref"], c_ref=rcfg["c_ref"], b_ref=rcfg["b_ref"])
-        self.done, self.mach_used, self._pool = set(), {}, None
+        self.vsp_key = (f"{sm.file_md5(vsp3)}|{','.join(self.aero_geoms)}|"
+                        f"{self.s_ref:.6g}|{self.c_ref:.6g}|{self.b_ref:.6g}")
+        self.v = None
+        self.done = set()
+        self.mach_used = {}
 
-    def _submit(self, c, alpha, inflight, results):
+    def point(self, c, alpha):
         name = f"M{c['mach']:g}_a{alpha:g}_h{c['alt'] / 1000:g}"
-        if name in results or name in inflight:
-            return name
         d = os.path.join(sm.WORK, "vspaero", name)
         info = os.path.join(d, "aero.json")
         if os.path.isfile(info) and os.path.isfile(os.path.join(d, "aero.npz")) and (not self.rerun or name in self.done):
             res = sm.read_json(info)
-            if res.get("vsp_key") == self.cfg["vsp_key"]:
+            if res.get("vsp_key") == self.vsp_key:
                 self.mach_used.setdefault((c["mach"], c["alt"]), res["mach_used"])
-                results[name] = dict(res, alpha=alpha, dir=d)
-                return name
-        if self._pool is None:
-            os.makedirs(os.path.join(sm.WORK, "vspaero"), exist_ok=True)
-            self._pool = ProcessPoolExecutor(
-                max_workers=os.cpu_count() or 1,
-                initializer=_aero_worker_init,
-                initargs=(self.vsp3, self.aero_geoms),
-            )
+                return dict(res, alpha=alpha, dir=d)
+        res = self._run(c, alpha, name, d)
+        self.done.add(name)
+        self.mach_used.setdefault((c["mach"], c["alt"]), res["mach_used"])
+        return dict(res, alpha=alpha, dir=d)
+
+    def _run(self, c, alpha, name, d):
+        if self.v is None:
+            self.v = sm.vsp()
+            self.v.ClearVSPModel()
+            self.v.ReadVSPFile(self.vsp3)
+            for g in self.v.FindGeoms():
+                self.v.SetSetFlag(g, 3, self.v.GetGeomName(g) in self.aero_geoms)
+        v = self.v
+        if os.path.isdir(d):
+            shutil.rmtree(d)
+        os.makedirs(d)
+        t0 = time.time()
+        v.SetVSP3FileName(os.path.join(d, "aero.vsp3"))
+        v.SetAnalysisInputDefaults("VSPAEROComputeGeometry")
+        set_inputs("VSPAEROComputeGeometry", GeomSet=-1, ThinGeomSet=3)
+        v.ExecAnalysis("VSPAEROComputeGeometry")
+
+        machs = [round(c["mach"] + n, 4) for n in MACH_NUDGES]
         pref = self.mach_used.get((c["mach"], c["alt"]))
-        fut = self._pool.submit(_aero_worker_run, c, alpha, name, d, self.cfg, pref)
-        inflight[name] = (fut, c, alpha, d)
-        return name
+        if pref in machs:
+            machs.remove(pref)
+            machs.insert(0, pref)
+        fem2d = os.path.join(d, "aero.fem2d")
+        for mach in machs:
+            if abs(mach - 1.0) < 0.05:
+                continue
+            if os.path.exists(fem2d):
+                os.remove(fem2d)
+            v.SetAnalysisInputDefaults("VSPAEROSweep")
+            set_inputs("VSPAEROSweep", GeomSet=-1, ThinGeomSet=3, RefFlag=0,
+                       Sref=self.s_ref, cref=self.c_ref, bref=self.b_ref, Xcg=self.cg_x,
+                       MachStart=mach, MachNpts=1, Machref=mach, AlphaStart=alpha, AlphaNpts=1,
+                       BetaStart=0.0, BetaNpts=1, ReCref=c["re"], NCPU=self.threads,
+                       WakeNumIter=1 if mach > 1 else 3, FixedWakeFlag=1 if mach > 1 else 0,
+                       RedirectFile=os.path.join(d, "vspaero.log"), **{"2DFEMFlag": 1})
+            v.ExecAnalysis("VSPAEROSweep")
+            try:
+                aero = read_fem2d(fem2d)
+            except (OSError, ValueError, StopIteration):
+                aero = None
+            if aero is not None and np.all(np.isfinite(aero["dcp"])):
+                break
+            print(f"  VSPAERO failed at Mach {mach} for {name}, nudging Mach", flush=True)
+        else:
+            raise SystemExit(f"VSPAERO failed for {name} at every Mach nudge")
+        f = -(aero["dcp"] * aero["area"])[:, None] * aero["normal"]
+        np.savez(os.path.join(d, "aero.npz"), centroid=aero["centroid"], f=f, dcp=aero["dcp"])
+        res = dict(vsp_key=self.vsp_key, mach_used=mach, fz_unit_q=float(f[:, 2].sum()),
+                   seconds=round(time.time() - t0, 1))
+        sm.write_json(os.path.join(d, "aero.json"), res)
+        print(f"VSPAERO {name}: Mach {mach}, Fz {res['fz_unit_q'] * c['q']:9.1f} N, "
+              f"n {res['fz_unit_q'] * c['q'] / self.weight:+.3f}, {res['seconds']} s", flush=True)
+        return res
 
-    def trim_all(self, cases, extra_points=()):
-        results, inflight, out = {}, {}, {}
-        states = [dict(c=c, target=c["n_target"] * self.weight / c["q"], pts=[], step=0,
-                       need=[self._submit(c, a, inflight, results) for a in self.alpha_start]) for c in cases]
-        extra_names = [self._submit(c, a, inflight, results) for c, a in extra_points]
-
-        def advance():
-            changed = True
-            while changed:
-                changed = False
-                for st in states:
-                    c = st["c"]
-                    if c["name"] in out or any(n not in results for n in st["need"]):
-                        continue
-                    changed = True
-                    if not st["pts"]:
-                        st["pts"] = [results[n] for n in st["need"]]
-                    else:
-                        p = results[st["need"][0]]
-                        ok = abs(p["fz_unit_q"] - st["target"]) * c["q"] / self.weight <= N_TOL
-                        if not ok and abs(p["alpha"]) == self.alpha_max and (st["target"] - p["fz_unit_q"]) * np.sign(st["target"]) > 0:
-                            out[c["name"]] = dict(p, capped=True)
-                            continue
-                        if ok or p["alpha"] == st["pts"][-1]["alpha"]:
-                            out[c["name"]] = dict(p, capped=False)
-                            continue
-                        st["pts"].append(p)
-                    if st["step"] >= MAX_TRIM_ITER:
-                        raise SystemExit(f"{c['name']}: no alpha found for n {c['n_target']:+g}")
-                    p1, p2 = st["pts"][-2], st["pts"][-1]
-                    if p2["fz_unit_q"] == p1["fz_unit_q"]:
-                        raise SystemExit(f"{c['name']}: no alpha found for n {c['n_target']:+g}")
-                    a = p2["alpha"] + (st["target"] - p2["fz_unit_q"]) * (p2["alpha"] - p1["alpha"]) / (p2["fz_unit_q"] - p1["fz_unit_q"])
-                    a = round(float(np.clip(a, -self.alpha_max, self.alpha_max)), 3)
-                    st["step"] += 1
-                    st["need"] = [self._submit(c, a, inflight, results)]
-
-        try:
-            advance()
-            while inflight:
-                fut_map = {fut: name for name, (fut, _, _, _) in inflight.items()}
-                done, _ = wait(fut_map, return_when=FIRST_COMPLETED)
-                for fut in done:
-                    name = fut_map[fut]
-                    _, c, alpha, d = inflight.pop(name)
-                    res = fut.result()
-                    self.done.add(name)
-                    self.mach_used.setdefault((c["mach"], c["alt"]), res["mach_used"])
-                    results[name] = dict(res, alpha=alpha, dir=d)
-                advance()
-        finally:
-            if self._pool is not None:
-                self._pool.shutdown(wait=True)
-                self._pool = None
-
-        return out, [results[n] for n in extra_names]
+    def trim(self, c):
+        target = c["n_target"] * self.weight / c["q"]
+        pts = [self.point(c, a) for a in self.alpha_start]
+        for _ in range(MAX_TRIM_ITER):
+            p1, p2 = pts[-2], pts[-1]
+            if p2["fz_unit_q"] == p1["fz_unit_q"]:
+                break
+            a = p2["alpha"] + (target - p2["fz_unit_q"]) * (p2["alpha"] - p1["alpha"]) / (p2["fz_unit_q"] - p1["fz_unit_q"])
+            a = round(float(np.clip(a, -self.alpha_max, self.alpha_max)), 3)
+            p = self.point(c, a)
+            ok = abs(p["fz_unit_q"] - target) * c["q"] / self.weight <= N_TOL
+            if not ok and abs(a) == self.alpha_max and (target - p["fz_unit_q"]) * np.sign(target) > 0:
+                return dict(p, capped=True)
+            if ok or a == p2["alpha"]:
+                return dict(p, capped=False)
+            pts.append(p)
+        raise SystemExit(f"{c['name']}: no alpha found for n {c['n_target']:+g}")
 
 
 class FEModel:
@@ -1236,18 +1170,16 @@ def main():
     conds = flight_conditions(rcfg)
     cases = load_cases(conds, rcfg["load_factors"], args.cases)
 
-    aero = Aero(vsp3, rcfg, args.rerun_aero)
-    extra = [] if args.aero_only else [(conds[0], a) for a in rcfg["alpha_start"]]
-    trimmed, extra_res = aero.trim_all(cases, extra)
+    aero = Aero(vsp3, rcfg, os.cpu_count() or 1, args.rerun_aero)
     for c in cases:
-        p = trimmed[c["name"]]
+        p = aero.trim(c)
         c.update(alpha=p["alpha"], capped=p["capped"], vspaero_mach=p["mach_used"], aero_dir=p["dir"],
                  n_limit=p["fz_unit_q"] * c["q"] / aero.weight)
         print(f"trim {c['name']}: alpha {c['alpha']:g} deg, n_limit {c['n_limit']:+.3f}"
               + (f" (alpha limit {rcfg['alpha_max']:g} deg)" if c["capped"] else ""), flush=True)
     if args.aero_only:
         return
-    low_fz = [p["fz_unit_q"] for p in extra_res]
+    low_fz = [aero.point(conds[0], a)["fz_unit_q"] for a in rcfg["alpha_start"]]
 
     model = sm.Model(vsp3, force_mesh=args.remesh)
     print(f"model: {len(model.xyz)} nodes, {len(model.shell_conn)} shells, {len(model.beam_conn)} beams", flush=True)
