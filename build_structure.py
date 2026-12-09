@@ -8,6 +8,7 @@ import structure_model as sm
 
 LIFTING_TYPES = {"wing", "htail", "vtail", "canard"}
 BODY_TYPES = {"fuselage", "boom", "pod"}
+CONTROL_SURFACES = {"elevon", "aileron", "elevator", "rudder"}
 STRUCT_NAMES = {
     "wing": "Wing_Structure",
     "fuselage": "Fuselage_Structure",
@@ -134,6 +135,31 @@ def validate_inputs(cfg):
                 check_sec(longs.get("section"), f"{b}.longerons.section")
                 if longs.get("cap"):
                     check_sec(longs["cap"], f"{b}.longerons.cap", {"beam"})
+
+    loads = cfg.get("loads") or {}
+    roll_cfg = loads.get("roll")
+    if roll_cfg is not None:
+        surf = str(roll_cfg.get("surface", "")).strip().lower()
+        req(surf in CONTROL_SURFACES, f"loads.roll.surface must be one of {sorted(CONTROL_SURFACES)}")
+        req(isinstance(roll_cfg.get("load_factors"), list) and len(roll_cfg["load_factors"]) > 0,
+            "loads.roll.load_factors must be a non-empty list")
+        sched = roll_cfg.get("deflection_schedule")
+        has_deg = isinstance(roll_cfg.get("deflection_deg"), (int, float))
+        has_sched = isinstance(sched, list) and len(sched) > 0 and all(
+            isinstance(pt, (list, tuple)) and len(pt) == 2 and all(isinstance(x, (int, float)) for x in pt) for pt in sched
+        )
+        req(has_deg or has_sched, "loads.roll requires numeric deflection_deg or non-empty [mach, deg] deflection_schedule")
+
+    pitch_cfg = loads.get("pitch_check")
+    if pitch_cfg is not None:
+        surf = str(pitch_cfg.get("surface", "")).strip().lower()
+        req(surf in CONTROL_SURFACES, f"loads.pitch_check.surface must be one of {sorted(CONTROL_SURFACES)}")
+        pcases = pitch_cfg.get("cases")
+        req(isinstance(pcases, list) and len(pcases) > 0, "loads.pitch_check.cases must be a non-empty list")
+        for i, pc in enumerate(pcases):
+            req(isinstance(pc.get("n"), (int, float)), f"loads.pitch_check.cases[{i}] requires numeric 'n'")
+            req(isinstance(pc.get("q_dot_rad_s2"), (int, float)) or isinstance(pc.get("deflection_deg"), (int, float)),
+                f"loads.pitch_check.cases[{i}] requires 'q_dot_rad_s2' or 'deflection_deg'")
 
 
 def _p3(vec):
@@ -578,6 +604,31 @@ def build(inputs_path=sm.DEFAULT_INPUTS, out_path=sm.DEFAULT_VSP3, model_overrid
     for b, info in bodies.items():
         if info["geom"] not in geom_map:
             raise SystemExit(f"body '{b}' geom '{info['geom']}' not found in {model_path} (available: {', '.join(sorted(geom_map))})")
+
+    ctrl_surfs = set()
+    for b, info in bodies.items():
+        gid = geom_map[info["geom"]]
+        for ss in v.GetSubSurfIDVec(gid):
+            if v.GetSubSurfType(ss) == v.SS_CONTROL:
+                sname = v.GetSubSurfName(gid, ss).strip().lower()
+                if sname not in CONTROL_SURFACES:
+                    raise SystemExit(
+                        f"body '{b}' control subsurface '{v.GetSubSurfName(gid, ss)}' is not allowed "
+                        f"(allowed: {', '.join(sorted(CONTROL_SURFACES))})"
+                    )
+                ctrl_surfs.add(sname)
+    loads = cfg.get("loads") or {}
+    for mname in ("roll", "pitch_check"):
+        mcfg = loads.get(mname)
+        if mcfg is not None:
+            surf = mcfg["surface"].strip().lower()
+            if surf not in ctrl_surfs:
+                raise SystemExit(
+                    f"loads.{mname}.surface '{mcfg['surface']}' not found as a pre-created SS_CONTROL subsurface "
+                    f"on active bodies in {model_path} (found: {', '.join(sorted(ctrl_surfs)) or 'none'})"
+                )
+    if ctrl_surfs and v.GetNumControlSurfaceGroups() == 0:
+        v.AutoGroupVSPAEROControlSurfaces()
 
     print(f"Building FEA structures from {os.path.basename(model_path)} + {os.path.basename(inputs_path)} ...", flush=True)
     mat_ids = build_materials(cfg["materials"])

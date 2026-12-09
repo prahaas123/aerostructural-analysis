@@ -15,7 +15,20 @@
     "load_factors": [6.0, -3.0],
     "fos": 1.5,
     "alpha_max_deg": 12.0,
-    "alpha_start_deg": [0.0, 2.0]
+    "alpha_start_deg": [0.0, 2.0],
+    "roll": {
+      "surface": "elevon",
+      "load_factors": [0.0, 4.0],
+      "deflection_deg": 15.0,
+      "deflection_schedule": [[0.4, 20.0], [0.9, 12.0], [1.5, 8.0]]
+    },
+    "pitch_check": {
+      "surface": "elevon",
+      "cases": [
+        { "name": "pitch_up",   "n": 1.0,  "q_dot_rad_s2": 10.0 },
+        { "name": "pitch_chk",  "n": 6.0,  "q_dot_rad_s2": -10.0 }
+      ]
+    }
   },
 
   "flight_conditions": [
