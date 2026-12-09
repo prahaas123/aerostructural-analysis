@@ -411,7 +411,7 @@ class FEModel:
                     cand = cnodes[m.xyz[cnodes, 2] >= z_hi - TIE_BAND]
             elif btype in bs.LIFTING_TYPES:
                 y_root = self.y_side[b]
-                if y_root < 1e-3 and self.bodies[parent]["type"] == "vtail":
+                if y_root < 1e-3:
                     py_max = float(np.abs(m.xyz[pskin, 1]).max())
                     cand = cnodes[np.abs(m.xyz[cnodes, 1]) <= max(TIE_TOL, py_max + TIE_BAND)]
                 else:
