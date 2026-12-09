@@ -870,10 +870,10 @@ def run_case(fe, case, aero, rcfg, threads, rerun, groups, key):
     q = case["q"]
     fos = rcfg["fos"]
     if not rerun and os.path.isfile(npz):
-        r = np.load(npz)
-        meta = json.loads(str(r["meta"]))
-        if meta.get("key") == key:
-            return evaluate(fe, case, groups, r, meta, res_file)
+        with np.load(npz) as r:
+            meta = json.loads(str(r["meta"]))
+            if meta.get("key") == key:
+                return evaluate(fe, case, groups, r, meta, res_file)
     if os.path.isdir(d):
         shutil.rmtree(d)
     os.makedirs(d)
@@ -897,7 +897,8 @@ def run_case(fe, case, aero, rcfg, threads, rerun, groups, key):
                 reaction_max=max((abs(v) for r_ in rf.values() for v in r_), default=0.0))
     np.savez_compressed(npz, U=U, F=F, Fa=Fa, fi=fi, fi_face=fi_face, fi_core=fi_core, fib=fib,
                         meta=json.dumps(meta))
-    return evaluate(fe, case, groups, np.load(npz), meta, res_file)
+    with np.load(npz) as r:
+        return evaluate(fe, case, groups, r, meta, res_file)
 
 
 def evaluate(fe, case, groups, r, meta, res_file):
@@ -1255,8 +1256,8 @@ def main():
     key = f"{model.defs['key']}|{FE_VERSION}|{rcfg['fos']}|{rcfg['mtow']}|{rcfg['cg_x']}|{strength_hash}"
 
     def job(c):
-        a = np.load(os.path.join(c["aero_dir"], "aero.npz"))
-        r = run_case(fe, c, a, rcfg, args.threads, args.rerun_fea, groups, f"{key}|{c['alpha']}|{c['vspaero_mach']}")
+        with np.load(os.path.join(c["aero_dir"], "aero.npz")) as a:
+            r = run_case(fe, c, a, rcfg, args.threads, args.rerun_fea, groups, f"{key}|{c['alpha']}|{c['vspaero_mach']}")
         tip_s = f", wing tip dz {r['wing_tip_dz_mm']} mm" if "wing_tip_dz_mm" in r else ""
         print(f"FEA {c['name']}: max FI {r['max_FI']:.3f} ({r['max_FI_group']}){tip_s}, n_ult {r['n_ult']}", flush=True)
         return r
@@ -1274,7 +1275,8 @@ def main():
         pick = rows if args.plots == "all" else sorted(rows, key=lambda r: -r["max_FI"])[:3]
         for r in pick:
             c = next(c for c in cases if c["name"] == r["case"])
-            data = dict(np.load(os.path.join(fea_dir, "cases", c["name"], "result.npz")))
+            with np.load(os.path.join(fea_dir, "cases", c["name"], "result.npz")) as npz_data:
+                data = dict(npz_data)
             case_dir = os.path.join(out, "cases", c["name"])
             case_plots(fe, c, r, data, case_dir, max(x["max_U_mm"] for x in rows) / 1e3)
             write_vtu(fe, c, data, os.path.join(case_dir, f"{c['name']}.vtu"))
