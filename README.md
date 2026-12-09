@@ -4,28 +4,31 @@
 
 - `inputs/model.vsp3`: OML-only OpenVSP geometry of the aircraft (no FEA structures or custom materials required).
 - `inputs/inputs.json`: configuration defining flight conditions (Mach and altitude), aircraft mass/CG/reference geometry, limit load factors, body-to-geom mapping (fuselage, wing, htail, vtail, etc.), materials and allowables, shell/laminate/beam/rib/spar cross-sections, and internal structure layout. See `inputs/input_guide.md` for full documentation.
-- `build_structure.py`: reads `inputs/model.vsp3` and `inputs/inputs.json`, builds all OpenVSP FEA materials, properties, structures, spars, ribs, bulkheads, frames, longerons, root trims, and cutouts, and writes `work/model_structure.vsp3`.
-- `structure_model.py`: shared module. Automatically invokes `build_structure.py` when `inputs/inputs.json` or `inputs/model.vsp3` changes, meshes every FEA structure in OpenVSP using high-order S6 shells and B32R beams (cached in `work/mesh/`), merges the meshes, and computes element areas, masses, and lumped nodal masses.
+- `build_structure.py`: reads `inputs/model.vsp3` and `inputs/inputs.json`, builds all OpenVSP FEA materials, properties, structures, spars, ribs, bulkheads, frames, longerons, root trims, and cutouts, and writes `work/model_structure.vsp3` (automatically invoked when `inputs/inputs.json` or `inputs/model.vsp3` changes).
+- `structure_model.py`: shared mesh/model layer. Meshes every FEA structure in OpenVSP using high-order S6 shells and B32R beams (cached in `work/mesh/`), merges the meshes, and computes element areas, masses, and lumped nodal masses.
+- `maneuvers/`: maneuver definitions (`balance.py`, `roll.py`, `pitch_check.py`) that generate flight cases and trim AoA / control surface deflections.
+- `analysis/`: modular pipeline stages (`config.py`, `aero.py`, `fe_model.py`, `calculix.py`, `postprocess.py`) handling flight conditions, VSPAERO execution, FE ties/slivers/inertia relief, CalculiX solving & failure criteria, and reporting/plotting.
 - `mass_properties.py`: structural mass, CG and inertia from `inputs/inputs.json`, with breakdowns by structure, part type, part, material, and layup/beam section. Writes `results/mass_properties.txt`.
-- `structural_run.py`: builds/meshes the structure, runs VSPAERO loads at the limit load factors, and solves CalculiX FEA for each Mach/altitude condition in `inputs/inputs.json`.
+- `structural_run.py`: CLI orchestrator that builds/meshes the structure, runs VSPAERO loads across configured maneuvers, solves CalculiX FEA, and writes reports/plots.
 
 Python 3.13 is required, because OpenVSP 3.57.1 does not load under 3.14. Run from this folder:
 
 ```text
 py -3.13 build_structure.py [--inputs inputs/inputs.json] [--model inputs/model.vsp3] [--out work/model_structure.vsp3]
 py -3.13 mass_properties.py [--inputs inputs/inputs.json] [--mtow 20] [--rebuild] [--remesh]
-py -3.13 structural_run.py [--inputs inputs/inputs.json] [--cases all|M1.2|M1.2_n+6_h11,...]
+py -3.13 structural_run.py [--inputs inputs/inputs.json] [--cases all|M1.2|M1.2_n+6_h11|sym|roll|pitch,...]
                            [--fos 1.5] [--mtow 20] [--cg-x 0.755] [--jobs 3] [--threads 4]
                            [--plots critical|all|none] [--aero-only] [--rebuild] [--rerun-aero] [--rerun-fea] [--remesh]
 ```
 
-Both `mass_properties.py` and `structural_run.py` automatically rebuild `work/model_structure.vsp3` and re-mesh whenever `inputs/inputs.json` or `inputs/model.vsp3` changes. Results are cached by case (`M<Mach>_n<limit load factor>_h<altitude km>`); VSPAERO points are cached per alpha in `work/vspaero/M<Mach>_a<alpha>_h<km>/`.
+Both `mass_properties.py` and `structural_run.py` automatically rebuild `work/model_structure.vsp3` and re-mesh whenever `inputs/inputs.json` or `inputs/model.vsp3` changes. `--cases` accepts `all` or comma-separated case names, `M<mach>` filters, or maneuver names/aliases (`balance`/`sym`, `roll`, `pitch_check`/`pitch`). Results are cached by case (`M<Mach>_<maneuver>_h<altitude km>`); VSPAERO points are cached per alpha and control deflection in `work/vspaero/`.
 
 ## Method
 
 1. **Structure build.** `build_structure.py` loads the OML geometry from `inputs/model.vsp3` and constructs all materials, laminates, beam cross-sections (`rect`, `circ`, `pipe`, `box`), built-up `i_beam`/`c_channel` profiles, and body structures (lifting-surface spars, ribs, root trims, cutouts; fuselage bulkheads, frames, longerons) declared in `inputs/inputs.json`.
 2. **Aero loads.** VSPAERO VLM runs on every body marked `"aero": true` in `inputs/inputs.json` (e.g. wing only for supersonic cases where fins return NaN, or wing + htail for conventional aircraft), at each Mach/altitude condition (ISA, Reynolds number from `aircraft.reference.c_ref_m`, auto-computed from the main wing if omitted).
    - Limit load factors come from `loads.load_factors` in `inputs/inputs.json` (e.g. `[6.0, -3.0]`). For each, alpha is found by secant iteration from `loads.alpha_start_deg` until `n_limit = Fz / W` is within `N_TOL` (0.01).
+   - Optional `loads.roll` and `loads.pitch_check` maneuvers deflect pre-existing OpenVSP `SS_CONTROL` subsurfaces (`elevon`, `aileron`, `elevator`, or `rudder`), trimming alpha for `roll` and solving coupled `(alpha, deflection)` via Broyden iteration for `pitch_check` (`q_dot_rad_s2` targets), with linear superposition fallback if large control deflections fail in VSPAERO.
    - Alpha is capped at ±`loads.alpha_max_deg`. Where the limit cannot be reached at the cap (low q), the case runs at the cap and is flagged `alpha_capped`.
    - When a supersonic point gives NaN, the run retries with Mach nudged ±0.03, ±0.06 or ±0.1. The Mach actually used is reported as `vspaero_mach`.
    - Panel forces are F = −ΔCp·q·A·n, read from `aero.fem2d`.
