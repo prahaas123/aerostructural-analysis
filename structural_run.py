@@ -1,13 +1,15 @@
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -30,7 +32,7 @@ TIE_BAND = 0.005
 TIE_TOL = 0.025
 MIN_SHELL_AREA = 1e-9
 SLIVER_RATIO = 0.5
-FE_VERSION = 2
+FE_VERSION = 3
 PLANAR_TOL = 1e-4
 G0 = 9.80665
 
@@ -51,6 +53,8 @@ def build_strength_table(mats_cfg):
             sy = f.get("Sy_MPa")
             xt = f.get("Xt_MPa", sy)
             xc = f.get("Xc_MPa", sy if sy is not None else xt)
+            if xt is None or xc is None:
+                raise SystemExit(f"material '{name}' failure requires Xt_MPa/Xc_MPa or Sy_MPa")
             out[name] = dict(kind="iso", Xt=float(xt) * 1e6, Xc=float(xc) * 1e6)
         else:
             raise SystemExit(f"material '{name}' has unsupported failure criterion '{crit}'")
@@ -59,14 +63,11 @@ def build_strength_table(mats_cfg):
 
 def compute_reference(vsp3, bodies, ref_cfg):
     ref_cfg = ref_cfg or {}
-    s_ref = ref_cfg.get("S_ref_m2")
-    c_ref = ref_cfg.get("c_ref_m")
-    b_ref = ref_cfg.get("b_ref_m")
+    s_ref, c_ref, b_ref = ref_cfg.get("S_ref_m2"), ref_cfg.get("c_ref_m"), ref_cfg.get("b_ref_m")
     if s_ref is not None and c_ref is not None and b_ref is not None:
         return float(s_ref), float(c_ref), float(b_ref)
-    wing_info = next((info for info in bodies.values() if info["type"] == "wing"), None)
-    if wing_info is None:
-        wing_info = next((info for info in bodies.values() if info["aero"]), None)
+    wing_info = next((info for info in bodies.values() if info["type"] == "wing"), None) or next(
+        (info for info in bodies.values() if info["aero"]), None)
     if wing_info is None:
         raise SystemExit("cannot auto-compute aircraft.reference without a wing/aero body")
     v = sm.vsp()
@@ -76,16 +77,13 @@ def compute_reference(vsp3, bodies, ref_cfg):
     if gid is None:
         raise SystemExit(f"reference geom '{wing_info['geom']}' not found in {vsp3}")
     p = sm.parms(gid)
-    s_ref = float(p["TotalArea"]) if s_ref is None else float(s_ref)
-    c_ref = float(p["TotalChord"]) if c_ref is None else float(c_ref)
-    b_ref = float(p["TotalSpan"]) if b_ref is None else float(b_ref)
-    return s_ref, c_ref, b_ref
+    return (float(p["TotalArea"]) if s_ref is None else float(s_ref),
+            float(p["TotalChord"]) if c_ref is None else float(c_ref),
+            float(p["TotalSpan"]) if b_ref is None else float(b_ref))
 
 
-def load_run_config(inputs_path, vsp3_path, args):
-    cfg = bs.load_inputs(inputs_path)
-    ac = cfg.get("aircraft") or {}
-    ld = cfg.get("loads") or {}
+def load_run_config(cfg, vsp3_path, args):
+    ac, ld = cfg.get("aircraft") or {}, cfg.get("loads") or {}
     if "mtow_kg" not in ac and args.mtow is None:
         raise SystemExit("inputs.json missing aircraft.mtow_kg")
     if "cg_x_m" not in ac and args.cg_x is None:
@@ -95,31 +93,22 @@ def load_run_config(inputs_path, vsp3_path, args):
     if not cfg.get("flight_conditions"):
         raise SystemExit("inputs.json missing flight_conditions")
 
-    bodies = {}
-    for k, info in cfg["bodies"].items():
-        if info is None:
-            continue
-        b = dict(info)
-        b["aero"] = bool(b.get("aero", b["type"] in ("wing", "htail", "canard")))
-        bodies[k] = b
+    bodies = {k: dict(info, aero=bool(info.get("aero", info["type"] in ("wing", "htail", "canard"))))
+              for k, info in cfg["bodies"].items() if info is not None}
     aero_geoms = tuple(b["geom"] for b in bodies.values() if b["aero"])
     if not aero_geoms:
         raise SystemExit("at least one active body must have aero=true for VSPAERO")
 
     s_ref, c_ref, b_ref = compute_reference(vsp3_path, bodies, ac.get("reference"))
     return dict(
-        raw=cfg,
         mtow=float(args.mtow if args.mtow is not None else ac["mtow_kg"]),
         cg_x=float(args.cg_x if args.cg_x is not None else ac["cg_x_m"]),
         fos=float(args.fos if args.fos is not None else ld["fos"]),
         load_factors=[float(n) for n in ld["load_factors"]],
         alpha_max=float(ld["alpha_max_deg"]),
         alpha_start=tuple(float(a) for a in ld.get("alpha_start_deg", [0.0, 2.0])),
-        s_ref=s_ref,
-        c_ref=c_ref,
-        b_ref=b_ref,
-        bodies=bodies,
-        aero_geoms=aero_geoms,
+        s_ref=s_ref, c_ref=c_ref, b_ref=b_ref,
+        bodies=bodies, aero_geoms=aero_geoms,
         strength=build_strength_table(cfg["materials"]),
         flight_conditions=cfg["flight_conditions"],
     )
@@ -143,14 +132,14 @@ def flight_conditions(rcfg):
             continue
         T, p, rho = isa(h)
         mu = 1.458e-6 * T ** 1.5 / (T + 110.4)
-        conds[(M, h)] = dict(mach=M, alt=h, T=T, p=p, rho=rho, q=0.7 * p * M * M,
+        conds[(M, h)] = dict(mach=M, alt=h, q=0.7 * p * M * M,
                              re=rho * M * math.sqrt(1.4 * 287.05287 * T) * rcfg["c_ref"] / mu)
     return sorted(conds.values(), key=lambda c: (c["mach"], c["alt"]))
 
 
-def load_cases(rcfg, selection):
+def load_cases(conds, load_factors, selection):
     cases = [dict(c, name=f"M{c['mach']:g}_n{n:+g}_h{c['alt'] / 1000:g}", n_target=n)
-             for c in flight_conditions(rcfg) for n in rcfg["load_factors"]]
+             for c in conds for n in load_factors]
     if selection == "all":
         return cases
     keys = selection.split(",")
@@ -160,23 +149,24 @@ def load_cases(rcfg, selection):
     return out
 
 
-def set_input(analysis, name, value):
+def set_inputs(analysis, **vals):
     v = sm.vsp()
-    t = v.GetAnalysisInputType(analysis, name)
-    if t == v.INT_DATA:
-        v.SetIntAnalysisInput(analysis, name, [int(value)])
-    elif t == v.DOUBLE_DATA:
-        v.SetDoubleAnalysisInput(analysis, name, [float(value)])
-    elif t == v.STRING_DATA:
-        v.SetStringAnalysisInput(analysis, name, [str(value)])
-    else:
-        raise KeyError(name)
+    for name, val in vals.items():
+        t = v.GetAnalysisInputType(analysis, name)
+        if t == v.INT_DATA:
+            v.SetIntAnalysisInput(analysis, name, [int(val)])
+        elif t == v.DOUBLE_DATA:
+            v.SetDoubleAnalysisInput(analysis, name, [float(val)])
+        elif t == v.STRING_DATA:
+            v.SetStringAnalysisInput(analysis, name, [str(val)])
+        else:
+            raise KeyError(name)
 
 
 def read_fem2d(path):
-    L = open(path).read().splitlines()
-    nn = int(L[0].split(":")[1])
-    nt = int(L[1].split(":")[1])
+    with open(path) as f:
+        L = f.read().splitlines()
+    nn, nt = int(L[0].split(":")[1]), int(L[1].split(":")[1])
     X = np.array([l.split() for l in L[4:4 + nn]], float)
     i0 = next(i for i, l in enumerate(L) if l.startswith("Node1")) + 1
     T = np.array([l.split() for l in L[i0:i0 + nt]], float)
@@ -187,123 +177,177 @@ def read_fem2d(path):
     return dict(centroid=X[tri].mean(axis=1), area=T[keep, 5], normal=T[keep, 6:9], dcp=D[keep])
 
 
-def read_polar_cl(path):
-    L = [l.split() for l in open(path).read().splitlines() if l.strip()]
-    for i, l in enumerate(L):
-        if "CLtot" in l:
-            return float(L[i + 1][l.index("CLtot")])
-    return float("nan")
+_aero_v = None
+
+
+def _aero_worker_init(vsp3, aero_geoms):
+    global _aero_v
+    os.environ["OMP_NUM_THREADS"] = "1"
+    vsp3 = os.path.abspath(vsp3)
+    with tempfile.TemporaryDirectory() as td:
+        old_tmp = {k: os.environ.get(k) for k in ("TEMP", "TMP")}
+        os.environ["TEMP"] = os.environ["TMP"] = td
+        try:
+            _aero_v = sm.vsp()
+        finally:
+            for k, val in old_tmp.items():
+                if val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = val
+    _aero_v.ClearVSPModel()
+    _aero_v.ReadVSPFile(vsp3)
+    for g in _aero_v.FindGeoms():
+        _aero_v.SetSetFlag(g, 3, _aero_v.GetGeomName(g) in aero_geoms)
+
+
+def _aero_worker_run(c, alpha, name, d, cfg, pref):
+    v = _aero_v
+    if os.path.isdir(d):
+        shutil.rmtree(d)
+    os.makedirs(d, exist_ok=True)
+    t0 = time.time()
+    v.SetVSP3FileName(os.path.join(d, "aero.vsp3"))
+    v.SetAnalysisInputDefaults("VSPAEROComputeGeometry")
+    set_inputs("VSPAEROComputeGeometry", GeomSet=-1, ThinGeomSet=3)
+    v.ExecAnalysis("VSPAEROComputeGeometry")
+
+    machs = [round(c["mach"] + n, 4) for n in MACH_NUDGES]
+    if pref in machs:
+        machs.remove(pref)
+        machs.insert(0, pref)
+    fem2d = os.path.join(d, "aero.fem2d")
+    for mach in machs:
+        if abs(mach - 1.0) < 0.05:
+            continue
+        if os.path.exists(fem2d):
+            os.remove(fem2d)
+        v.SetAnalysisInputDefaults("VSPAEROSweep")
+        set_inputs("VSPAEROSweep", GeomSet=-1, ThinGeomSet=3, RefFlag=0,
+                   Sref=cfg["s_ref"], cref=cfg["c_ref"], bref=cfg["b_ref"], Xcg=cfg["cg_x"],
+                   MachStart=mach, MachNpts=1, Machref=mach, AlphaStart=alpha, AlphaNpts=1,
+                   BetaStart=0.0, BetaNpts=1, ReCref=c["re"], NCPU=1,
+                   WakeNumIter=1 if mach > 1 else 3, FixedWakeFlag=1 if mach > 1 else 0,
+                   RedirectFile=os.path.join(d, "vspaero.log"), **{"2DFEMFlag": 1})
+        v.ExecAnalysis("VSPAEROSweep")
+        try:
+            aero = read_fem2d(fem2d)
+        except (OSError, ValueError, StopIteration):
+            aero = None
+        if aero is not None and np.all(np.isfinite(aero["dcp"])):
+            break
+        print(f"  VSPAERO failed at Mach {mach} for {name}, nudging Mach", flush=True)
+    else:
+        raise RuntimeError(f"VSPAERO failed for {name} at every Mach nudge")
+    f = -(aero["dcp"] * aero["area"])[:, None] * aero["normal"]
+    np.savez(os.path.join(d, "aero.npz"), centroid=aero["centroid"], f=f, dcp=aero["dcp"])
+    res = dict(vsp_key=cfg["vsp_key"], mach_used=mach, fz_unit_q=float(f[:, 2].sum()),
+               seconds=round(time.time() - t0, 1))
+    sm.write_json(os.path.join(d, "aero.json"), res)
+    print(f"VSPAERO {name}: Mach {mach}, Fz {res['fz_unit_q'] * c['q']:9.1f} N, "
+          f"n {res['fz_unit_q'] * c['q'] / cfg['weight']:+.3f}, {res['seconds']} s", flush=True)
+    return res
 
 
 class Aero:
-    def __init__(self, vsp3, rcfg, threads, rerun):
-        self.vsp3, self.threads, self.rerun = vsp3, threads, rerun
-        self.cg_x = rcfg["cg_x"]
+    def __init__(self, vsp3, rcfg, rerun):
+        self.vsp3, self.rerun = vsp3, rerun
         self.weight = rcfg["mtow"] * G0
         self.aero_geoms = rcfg["aero_geoms"]
-        self.s_ref, self.c_ref, self.b_ref = rcfg["s_ref"], rcfg["c_ref"], rcfg["b_ref"]
-        self.alpha_start = rcfg["alpha_start"]
-        self.alpha_max = rcfg["alpha_max"]
-        self.vsp_key = (f"{sm.file_md5(vsp3)}|{','.join(self.aero_geoms)}|"
-                        f"{self.s_ref:.6g}|{self.c_ref:.6g}|{self.b_ref:.6g}")
-        self.v = None
-        self.done = set()
-        self.mach_used = {}
+        self.alpha_start, self.alpha_max = rcfg["alpha_start"], rcfg["alpha_max"]
+        vsp_key = (f"{sm.file_md5(vsp3)}|{','.join(self.aero_geoms)}|"
+                   f"{rcfg['s_ref']:.6g}|{rcfg['c_ref']:.6g}|{rcfg['b_ref']:.6g}")
+        self.cfg = dict(vsp_key=vsp_key, cg_x=rcfg["cg_x"], weight=self.weight,
+                        s_ref=rcfg["s_ref"], c_ref=rcfg["c_ref"], b_ref=rcfg["b_ref"])
+        self.done, self.mach_used, self._pool = set(), {}, None
 
-    def point(self, c, alpha):
+    def _submit(self, c, alpha, inflight, results):
         name = f"M{c['mach']:g}_a{alpha:g}_h{c['alt'] / 1000:g}"
+        if name in results or name in inflight:
+            return name
         d = os.path.join(sm.WORK, "vspaero", name)
         info = os.path.join(d, "aero.json")
-        cached = os.path.isfile(info) and os.path.isfile(os.path.join(d, "aero.npz"))
-        if cached and (not self.rerun or name in self.done):
-            res = json.load(open(info))
-            if res.get("vsp_key") == self.vsp_key:
+        if os.path.isfile(info) and os.path.isfile(os.path.join(d, "aero.npz")) and (not self.rerun or name in self.done):
+            res = sm.read_json(info)
+            if res.get("vsp_key") == self.cfg["vsp_key"]:
                 self.mach_used.setdefault((c["mach"], c["alt"]), res["mach_used"])
-                return dict(res, alpha=alpha, dir=d)
-        res = self._run(c, alpha, name, d)
-        self.done.add(name)
-        self.mach_used.setdefault((c["mach"], c["alt"]), res["mach_used"])
-        return dict(res, alpha=alpha, dir=d)
-
-    def _run(self, c, alpha, name, d):
-        if self.v is None:
-            self.v = sm.vsp()
-            self.v.ClearVSPModel()
-            self.v.ReadVSPFile(self.vsp3)
-            for g in self.v.FindGeoms():
-                self.v.SetSetFlag(g, 3, self.v.GetGeomName(g) in self.aero_geoms)
-        v = self.v
-        if os.path.isdir(d):
-            shutil.rmtree(d)
-        os.makedirs(d)
-        t0 = time.time()
-        machs = [round(c["mach"] + n, 4) for n in MACH_NUDGES]
+                results[name] = dict(res, alpha=alpha, dir=d)
+                return name
+        if self._pool is None:
+            os.makedirs(os.path.join(sm.WORK, "vspaero"), exist_ok=True)
+            self._pool = ProcessPoolExecutor(
+                max_workers=os.cpu_count() or 1,
+                initializer=_aero_worker_init,
+                initargs=(self.vsp3, self.aero_geoms),
+            )
         pref = self.mach_used.get((c["mach"], c["alt"]))
-        if pref in machs:
-            machs.remove(pref)
-            machs.insert(0, pref)
-        for mach in machs:
-            if abs(mach - 1.0) < 0.05:
-                continue
-            v.SetVSP3FileName(os.path.join(d, "aero.vsp3"))
-            v.SetAnalysisInputDefaults("VSPAEROComputeGeometry")
-            set_input("VSPAEROComputeGeometry", "GeomSet", -1)
-            set_input("VSPAEROComputeGeometry", "ThinGeomSet", 3)
-            v.ExecAnalysis("VSPAEROComputeGeometry")
-            a = "VSPAEROSweep"
-            v.SetAnalysisInputDefaults(a)
-            for k, val in dict(GeomSet=-1, ThinGeomSet=3, RefFlag=0, Sref=self.s_ref, cref=self.c_ref, bref=self.b_ref,
-                               Xcg=self.cg_x, MachStart=mach, MachNpts=1, Machref=mach, AlphaStart=alpha, AlphaNpts=1,
-                               BetaStart=0.0, BetaNpts=1, ReCref=c["re"], NCPU=self.threads,
-                               WakeNumIter=1 if mach > 1 else 3, FixedWakeFlag=1 if mach > 1 else 0,
-                               RedirectFile=os.path.join(d, "vspaero.log"), **{"2DFEMFlag": 1}).items():
-                set_input(a, k, val)
-            v.ExecAnalysis(a)
-            try:
-                aero = read_fem2d(os.path.join(d, "aero.fem2d"))
-            except (OSError, ValueError, StopIteration):
-                aero = None
-            if aero is not None and np.all(np.isfinite(aero["dcp"])):
-                break
-            print(f"  VSPAERO failed at Mach {mach} for {name}, nudging Mach", flush=True)
-        else:
-            raise SystemExit(f"VSPAERO failed for {name} at every Mach nudge")
-        f = -(aero["dcp"] * aero["area"])[:, None] * aero["normal"]
-        np.savez(os.path.join(d, "aero.npz"), centroid=aero["centroid"], f=f, dcp=aero["dcp"])
-        res = dict(vsp_key=self.vsp_key, mach_used=mach, cl_polar=read_polar_cl(os.path.join(d, "aero.polar")),
-                   fz_unit_q=float(f[:, 2].sum()), seconds=round(time.time() - t0, 1))
-        json.dump(res, open(os.path.join(d, "aero.json"), "w"), indent=1)
-        print(f"VSPAERO {name}: Mach {mach}, Fz {res['fz_unit_q'] * c['q']:9.1f} N, "
-              f"n {res['fz_unit_q'] * c['q'] / self.weight:+.3f}, {res['seconds']} s", flush=True)
-        return res
+        fut = self._pool.submit(_aero_worker_run, c, alpha, name, d, self.cfg, pref)
+        inflight[name] = (fut, c, alpha, d)
+        return name
 
-    def trim(self, c):
-        target = c["n_target"] * self.weight / c["q"]
-        pts = [self.point(c, a) for a in self.alpha_start]
-        for _ in range(MAX_TRIM_ITER):
-            p1, p2 = pts[-2], pts[-1]
-            if p2["fz_unit_q"] == p1["fz_unit_q"]:
-                break
-            a = p2["alpha"] + (target - p2["fz_unit_q"]) * (p2["alpha"] - p1["alpha"]) / (p2["fz_unit_q"] - p1["fz_unit_q"])
-            a = round(float(np.clip(a, -self.alpha_max, self.alpha_max)), 3)
-            p = self.point(c, a)
-            ok = abs(p["fz_unit_q"] - target) * c["q"] / self.weight <= N_TOL
-            if not ok and abs(a) == self.alpha_max and (target - p["fz_unit_q"]) * np.sign(target) > 0:
-                return dict(p, capped=True)
-            if ok or a == p2["alpha"]:
-                return dict(p, capped=False)
-            pts.append(p)
-        raise SystemExit(f"{c['name']}: no alpha found for n {c['n_target']:+g}")
+    def trim_all(self, cases, extra_points=()):
+        results, inflight, out = {}, {}, {}
+        states = [dict(c=c, target=c["n_target"] * self.weight / c["q"], pts=[], step=0,
+                       need=[self._submit(c, a, inflight, results) for a in self.alpha_start]) for c in cases]
+        extra_names = [self._submit(c, a, inflight, results) for c, a in extra_points]
+
+        def advance():
+            changed = True
+            while changed:
+                changed = False
+                for st in states:
+                    c = st["c"]
+                    if c["name"] in out or any(n not in results for n in st["need"]):
+                        continue
+                    changed = True
+                    if not st["pts"]:
+                        st["pts"] = [results[n] for n in st["need"]]
+                    else:
+                        p = results[st["need"][0]]
+                        ok = abs(p["fz_unit_q"] - st["target"]) * c["q"] / self.weight <= N_TOL
+                        if not ok and abs(p["alpha"]) == self.alpha_max and (st["target"] - p["fz_unit_q"]) * np.sign(st["target"]) > 0:
+                            out[c["name"]] = dict(p, capped=True)
+                            continue
+                        if ok or p["alpha"] == st["pts"][-1]["alpha"]:
+                            out[c["name"]] = dict(p, capped=False)
+                            continue
+                        st["pts"].append(p)
+                    if st["step"] >= MAX_TRIM_ITER:
+                        raise SystemExit(f"{c['name']}: no alpha found for n {c['n_target']:+g}")
+                    p1, p2 = st["pts"][-2], st["pts"][-1]
+                    if p2["fz_unit_q"] == p1["fz_unit_q"]:
+                        raise SystemExit(f"{c['name']}: no alpha found for n {c['n_target']:+g}")
+                    a = p2["alpha"] + (st["target"] - p2["fz_unit_q"]) * (p2["alpha"] - p1["alpha"]) / (p2["fz_unit_q"] - p1["fz_unit_q"])
+                    a = round(float(np.clip(a, -self.alpha_max, self.alpha_max)), 3)
+                    st["step"] += 1
+                    st["need"] = [self._submit(c, a, inflight, results)]
+
+        try:
+            advance()
+            while inflight:
+                fut_map = {fut: name for name, (fut, _, _, _) in inflight.items()}
+                done, _ = wait(fut_map, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    name = fut_map[fut]
+                    _, c, alpha, d = inflight.pop(name)
+                    res = fut.result()
+                    self.done.add(name)
+                    self.mach_used.setdefault((c["mach"], c["alt"]), res["mach_used"])
+                    results[name] = dict(res, alpha=alpha, dir=d)
+                advance()
+        finally:
+            if self._pool is not None:
+                self._pool.shutdown(wait=True)
+                self._pool = None
+
+        return out, [results[n] for n in extra_names]
 
 
 class FEModel:
     def __init__(self, model, bodies, mtow, cg_x):
-        self.m = model
-        self.bodies = bodies
-        self.mtow = mtow
+        self.m, self.bodies, self.mtow = model, bodies, mtow
         geom_to_struct = {s["geom"]: s["name"] for s in model.defs["structures"]}
-        self.body_struct = {}
-        self.struct_body = {}
+        self.body_struct, self.struct_body = {}, {}
         for b, info in bodies.items():
             s = geom_to_struct.get(info["geom"])
             if s is None:
@@ -312,8 +356,8 @@ class FEModel:
             self.struct_body[s] = b
 
         self.fuse_body = next((b for b, info in bodies.items() if info["type"] == "fuselage"), None)
-        self.wing_body = next((b for b, info in bodies.items() if info["type"] == "wing"), None)
-        self.primary_body = self.fuse_body or self.wing_body or next(iter(bodies))
+        wing_body = next((b for b, info in bodies.items() if info["type"] == "wing"), None)
+        self.primary_body = self.fuse_body or wing_body or next(iter(bodies))
         self.aero_bodies = [b for b, info in bodies.items() if info["aero"]]
         self.lifting_bodies = [b for b, info in bodies.items() if info["type"] in bs.LIFTING_TYPES]
 
@@ -323,8 +367,11 @@ class FEModel:
         self.used[model.shell_conn[self.shell_keep].ravel()] = True
         if len(model.beam_conn):
             self.used[model.beam_conn.ravel()] = True
-        self.skin = {s: np.array([n for n in model.nodes_of(s, "Skin") if self.used[n]]) for s in self.struct_body}
-        self.good = self.shell_keep & self._quality()
+        self.skin = {}
+        for s in self.struct_body:
+            nodes = model.nodes_of(s, part_prefix="Skin")
+            self.skin[s] = nodes[self.used[nodes]]
+        self._skin_trees = {s: cKDTree(model.xyz[n, :2]) for s, n in self.skin.items() if len(n)}
         self._ties()
         self._masses(cg_x)
         self._supports()
@@ -333,57 +380,61 @@ class FEModel:
         m = self.m
         p = m.xyz[m.shell_conn[:, :3]]
         edge = np.max([np.linalg.norm(p[:, i] - p[:, (i + 1) % 3], axis=1) for i in range(3)], axis=0)
-        t = np.array([m.thickness(q) for q in m.shell_prop])
-        return 2 * m.shell_area / np.maximum(edge, 1e-12) >= SLIVER_RATIO * t
+        return 2 * m.shell_area / np.maximum(edge, 1e-12) >= SLIVER_RATIO * m.shell_thickness
 
-    def _planar(self, key):
-        m = self.m
-        k = np.where((m.shell_struct == key[0]) & (m.shell_part == key[1]) & self.shell_keep)[0]
-        pts = m.xyz[np.unique(m.shell_conn[k])]
-        u, sv, vt = np.linalg.svd(pts - pts.mean(axis=0), full_matrices=False)
-        return k, (vt[-1] if sv[-1] / np.sqrt(len(pts)) < PLANAR_TOL else None)
+    def _plane_normal(self, k):
+        pts = self.m.xyz[np.unique(self.m.shell_conn[k])]
+        if len(pts) < 3:
+            return None
+        d = pts - pts.mean(axis=0)
+        ev, evec = np.linalg.eigh(d.T @ d)
+        return evec[:, 0] if math.sqrt(max(float(ev[0]), 0.0) / len(pts)) < PLANAR_TOL else None
 
     def _slivers(self):
         m = self.m
         c = m.shell_conn
         good = self._quality()
-        self.planes = {}
-        bad = []
-        for key in dict.fromkeys(zip(m.shell_struct, m.shell_part)):
-            k, n0 = self._planar(key)
-            self.planes[key] = n0
-            if n0 is None:
-                bad += list(k[~good[k]])
-        self.shell_keep[bad] = False
-        edges = {}
+        part_elems = {}
         for e in np.where(self.shell_keep)[0]:
-            for i in range(3):
-                edges.setdefault(frozenset((c[e, i], c[e, (i + 1) % 3])), []).append(e)
-        dep = set()
+            part_elems.setdefault((m.shell_struct[e], m.shell_part[e]), []).append(e)
+        self.planar_parts = []
+        bad = []
+        for idx_list in part_elems.values():
+            k = np.array(idx_list, dtype=int)
+            n0 = self._plane_normal(k)
+            if n0 is None:
+                bad.extend(k[~good[k]])
+            else:
+                self.planar_parts.append((k, n0))
+        self.shell_keep[bad] = False
+        self.good = self.shell_keep & good
         self.sliver_eq = []
-        for e in bad:
-            p = m.xyz[c[e, :3]]
-            i = int(np.argmax([np.linalg.norm(p[(j + 1) % 3] - p[j]) for j in range(3)]))
-            A, B, P = c[e, i], c[e, (i + 1) % 3], c[e, (i + 2) % 3]
-            M = c[e, 3 + i]
-            if not edges.get(frozenset((A, B))):
-                continue
-            ab = m.xyz[B] - m.xyz[A]
-            for d in (P, c[e, 3 + (i + 1) % 3], c[e, 3 + (i + 2) % 3]):
-                if d in dep or d in (A, B, M):
+        if bad:
+            edges = set()
+            for e in np.where(self.shell_keep)[0]:
+                for i in range(3):
+                    a, b = int(c[e, i]), int(c[e, (i + 1) % 3])
+                    edges.add((a, b) if a < b else (b, a))
+            dep = set()
+            for e in bad:
+                p = m.xyz[c[e, :3]]
+                i = int(np.argmax([np.linalg.norm(p[(j + 1) % 3] - p[j]) for j in range(3)]))
+                A, B, P = int(c[e, i]), int(c[e, (i + 1) % 3]), int(c[e, (i + 2) % 3])
+                M = int(c[e, 3 + i])
+                if ((A, B) if A < B else (B, A)) not in edges:
                     continue
-                sa = float(np.clip((m.xyz[d] - m.xyz[A]).dot(ab) / ab.dot(ab), 0, 1))
-                self.sliver_eq.append((d, ((A, (1 - sa) * (1 - 2 * sa)), (M, 4 * sa * (1 - sa)), (B, sa * (2 * sa - 1)))))
-                dep.add(d)
+                ab = m.xyz[B] - m.xyz[A]
+                for d in (P, int(c[e, 3 + (i + 1) % 3]), int(c[e, 3 + (i + 2) % 3])):
+                    if d in dep or d in (A, B, M):
+                        continue
+                    sa = float(np.clip((m.xyz[d] - m.xyz[A]).dot(ab) / ab.dot(ab), 0, 1))
+                    self.sliver_eq.append((d, ((A, (1 - sa) * (1 - 2 * sa)), (M, 4 * sa * (1 - sa)), (B, sa * (2 * sa - 1)))))
+                    dep.add(d)
         self.n_sliver = len(bad)
 
     def _ties(self):
         m = self.m
-        self.ties = []
-        self.y_side = {}
-        gaps = []
-        parent_trees = {}
-
+        self.ties, self.y_side, gaps, parent_trees = [], {}, [], {}
         for b, info in self.bodies.items():
             cs = self.body_struct[b]
             if info["type"] in ("wing", "htail", "canard"):
@@ -397,28 +448,21 @@ class FEModel:
                 parent_trees[ps] = (pe, cKDTree(m.shell_centroid[pe]))
             pe, tree = parent_trees[ps]
 
-            cnodes = np.array([n for n in m.nodes_of(cs, beams=True) if self.used[n]])
-            cskin = self.skin[cs]
-            pskin = self.skin[ps]
-            btype = info["type"]
-
+            cnodes = m.nodes_of(cs, beams=True)
+            cnodes = cnodes[self.used[cnodes]]
+            cskin, pskin, btype = self.skin[cs], self.skin[ps], info["type"]
             if btype == "vtail":
                 p_zmid = float(m.xyz[pskin, 2].mean())
                 z_lo, z_hi = float(m.xyz[cskin, 2].min()), float(m.xyz[cskin, 2].max())
-                if abs(z_lo - p_zmid) <= abs(z_hi - p_zmid):
-                    cand = cnodes[m.xyz[cnodes, 2] <= z_lo + TIE_BAND]
-                else:
-                    cand = cnodes[m.xyz[cnodes, 2] >= z_hi - TIE_BAND]
+                cand = cnodes[m.xyz[cnodes, 2] <= z_lo + TIE_BAND] if abs(z_lo - p_zmid) <= abs(z_hi - p_zmid) else cnodes[m.xyz[cnodes, 2] >= z_hi - TIE_BAND]
             elif btype in bs.LIFTING_TYPES:
                 y_root = self.y_side[b]
                 if y_root < 1e-3:
-                    py_max = float(np.abs(m.xyz[pskin, 1]).max())
-                    cand = cnodes[np.abs(m.xyz[cnodes, 1]) <= max(TIE_TOL, py_max + TIE_BAND)]
+                    cand = cnodes[np.abs(m.xyz[cnodes, 1]) <= max(TIE_TOL, float(np.abs(m.xyz[pskin, 1]).max()) + TIE_BAND)]
                 else:
                     cand = cnodes[np.abs(np.abs(m.xyz[cnodes, 1]) - y_root) <= TIE_BAND]
             else:
-                d_near, _ = tree.query(m.xyz[cnodes], k=1)
-                cand = cnodes[d_near <= max(0.1, 4.0 * TIE_TOL)]
+                cand = cnodes[tree.query(m.xyz[cnodes], k=1)[0] <= max(0.1, 4.0 * TIE_TOL)]
 
             if not len(cand):
                 continue
@@ -451,13 +495,15 @@ class FEModel:
             raise SystemExit(f"structure {ms:.2f} kg is heavier than MTOW {self.mtow} kg")
         x_ns = (self.mtow * cg_x - ms * xs) / mns
         ps = self.body_struct[self.primary_body]
-        skin = set(self.skin[ps])
+        skin_mask = np.zeros(len(m.xyz), bool)
+        skin_mask[self.skin[ps]] = True
         prefixes = ("Bulkhead", "Frame") if self.bodies[self.primary_body]["type"] in bs.BODY_TYPES else ("Rib",)
         stations = []
         parts = np.r_[m.shell_part[m.shell_struct == ps], m.beam_part[m.beam_struct == ps]]
         for part in dict.fromkeys(parts):
             if str(part).startswith(prefixes):
-                nodes = np.array([n for n in m.nodes_of(ps, str(part), beams=True) if n in skin])
+                nodes = m.nodes_of(ps, part=str(part), beams=True)
+                nodes = nodes[skin_mask[nodes]]
                 if len(nodes):
                     stations.append((m.xyz[nodes, 0].mean(), nodes))
         if not stations:
@@ -498,22 +544,20 @@ class FEModel:
         def near(x):
             s = skin[np.abs(m.xyz[skin, 0] - x) < band]
             return s if len(s) else skin[np.argsort(np.abs(m.xyz[skin, 0] - x))[:20]]
-        a = near(x0)
-        b = near(x1)
+        a, b = near(x0), near(x1)
         self.supports = [(int(a[np.argmin(m.xyz[a, 2])]), (1, 2, 3)), (int(b[np.argmin(m.xyz[b, 2])]), (2, 3)),
                          (int(a[np.argmax(m.xyz[a, 1])]), (3,))]
 
     def map_aero(self, aero_f, centroids):
-        m = self.m
-        F = np.zeros((len(m.xyz), 3))
-        fn = self.skin[self.body_struct[self.fuse_body]] if self.fuse_body else None
+        F = np.zeros((len(self.m.xyz), 3))
+        fs = self.body_struct[self.fuse_body] if self.fuse_body else None
 
-        def spread(sel, nodes):
+        def spread(sel, sname):
             if not sel.any():
                 return
+            nodes = self.skin[sname]
             k_n = min(MAP_NEIGHBOURS, len(nodes))
-            tree = cKDTree(m.xyz[nodes, :2])
-            d, k = tree.query(centroids[sel, :2], k=k_n)
+            d, k = self._skin_trees[sname].query(centroids[sel, :2], k=k_n)
             if k_n == 1:
                 d, k = d[:, None], k[:, None]
             w = 1.0 / np.maximum(d, 1e-4)
@@ -522,52 +566,35 @@ class FEModel:
                 np.add.at(F, nodes[k[:, j]], aero_f[sel] * w[:, j:j + 1])
 
         if len(self.aero_bodies) == 1:
-            b = self.aero_bodies[0]
-            bn = self.skin[self.body_struct[b]]
-            ys = self.y_side.get(b, 0.0)
-            if fn is not None and ys > 1e-4:
-                out = np.abs(centroids[:, 1]) >= ys
-                spread(out, bn)
-                spread(~out, fn)
-            else:
-                spread(np.ones(len(centroids), bool), bn)
+            owner = np.zeros(len(centroids), dtype=int)
         else:
-            dists = []
-            for b in self.aero_bodies:
-                bn = self.skin[self.body_struct[b]]
-                d, _ = cKDTree(m.xyz[bn, :2]).query(centroids[:, :2], k=1)
-                dists.append(d)
+            dists = [self._skin_trees[self.body_struct[b]].query(centroids[:, :2], k=1)[0] for b in self.aero_bodies]
             owner = np.argmin(np.vstack(dists), axis=0)
-            for idx, b in enumerate(self.aero_bodies):
-                sel = owner == idx
-                if not sel.any():
-                    continue
-                bn = self.skin[self.body_struct[b]]
-                ys = self.y_side.get(b, 0.0)
-                if fn is not None and ys > 1e-4:
-                    out = sel & (np.abs(centroids[:, 1]) >= ys)
-                    inb = sel & ~out
-                    spread(out, bn)
-                    spread(inb, fn)
-                else:
-                    spread(sel, bn)
+
+        for idx, b in enumerate(self.aero_bodies):
+            sel = owner == idx
+            if not sel.any():
+                continue
+            bs_name = self.body_struct[b]
+            ys = self.y_side.get(b, 0.0)
+            if fs is not None and ys > 1e-4:
+                out = sel & (np.abs(centroids[:, 1]) >= ys)
+                spread(out, bs_name)
+                spread(sel & ~out, fs)
+            else:
+                spread(sel, bs_name)
         return F
 
     def inertia(self, F):
         r = self.m.xyz - self.cg
         m = self.mass
-        M = m.sum()
-        I = np.eye(3) * np.sum(m * (r ** 2).sum(axis=1)) - (m[:, None] * r).T @ r
-        Ft = F.sum(axis=0)
-        Mt = np.cross(r, F).sum(axis=0)
-        a = Ft / M
-        alpha = np.linalg.solve(I, Mt)
-        Fi = -m[:, None] * (a + np.cross(alpha, r))
-        return Fi, dict(n_z=float(a[2] / G0), alpha=alpha.tolist(), M_aero=Mt.tolist())
+        I = sm.inertia_tensor(m, self.m.xyz, self.cg)
+        a = F.sum(axis=0) / m.sum()
+        alpha = np.linalg.solve(I, np.cross(r, F).sum(axis=0))
+        return -m[:, None] * (a + np.cross(alpha, r)), float(a[2] / G0)
 
     def write_model(self, path):
-        m = self.m
-        mats = m.materials
+        m, mats = self.m, self.m.materials
         L = ["*NODE, NSET=NALL"]
         L += [f"{i + 1},{p[0]:.9g},{p[1]:.9g},{p[2]:.9g}" for i, p in enumerate(m.xyz)]
         shells = np.where(self.shell_keep)[0]
@@ -581,43 +608,40 @@ class FEModel:
             L.append("*ELEMENT, TYPE=B32R, ELSET=BEAMS")
             L += [f"{self.beam_eid[e]}," + ",".join(str(n + 1) for n in m.beam_conn[e]) for e in range(nb)]
 
-        used_mats, beam_mats = set(), set()
-        for p in set(m.shell_prop[shells]):
-            used_mats |= {l[0] for l in m.properties[p]["layers"]}
-        for p in set(m.beam_prop):
-            beam_mats.add(m.properties[p]["material"])
+        used_mats = {l[0] for p in set(m.shell_prop[shells]) for l in m.properties[p]["layers"]}
+        beam_mats = {m.properties[p]["material"] for p in set(m.beam_prop)}
         for name in sorted(used_mats):
             L += self._material(name, mats[name], iso=False)
         for name in sorted(beam_mats):
             L += self._material(name + "_BEAM", mats[name], iso=True)
 
+        def add_elset(name, eids):
+            L.append(f"*ELSET, ELSET={name}")
+            L.extend(",".join(map(str, eids[i:i + 12])) for i in range(0, len(eids), 12))
+
         n = m.shell_normal.copy()
         idx = np.argmax(np.abs(n), axis=1)
         n *= np.sign(n[np.arange(len(n)), idx])[:, None]
-        key = np.round(n * 8).astype(int)
-        _, binid = np.unique(key, axis=0, return_inverse=True)
+        _, binid = np.unique(np.round(n * 8).astype(int), axis=0, return_inverse=True)
         binid = binid.ravel()
-        orient = {}
-        groups = {}
+        orient, groups = {}, {}
         for e in shells:
             groups.setdefault((m.shell_prop[e], binid[e]), []).append(self.shell_eid[e])
         for (prop, b), eids in sorted(groups.items()):
             if b not in orient:
                 nb_ = n[binid == b].mean(axis=0)
                 nb_ /= np.linalg.norm(nb_)
-                g = np.eye(3)[0] if abs(nb_[0]) < 0.7 else (np.eye(3)[1] if abs(nb_[1]) < 0.7 else np.eye(3)[2])
+                g = np.eye(3)[0 if abs(nb_[0]) < 0.7 else (1 if abs(nb_[1]) < 0.7 else 2)]
                 a = g - g.dot(nb_) * nb_
                 a /= np.linalg.norm(a)
                 orient[b] = (a, np.cross(nb_, a), set())
             name = f"G_{re.sub(r'[^A-Za-z0-9]', '', prop)}_{b}"
-            L.append(f"*ELSET, ELSET={name}")
-            L += [",".join(map(str, eids[i:i + 12])) for i in range(0, len(eids), 12)]
-            sec = [f"*SHELL SECTION, ELSET={name}, COMPOSITE, OFFSET=0"]
+            add_elset(name, eids)
+            L.append(f"*SHELL SECTION, ELSET={name}, COMPOSITE, OFFSET=0")
             for mat, t, th in m.properties[prop]["layers"]:
                 oname = f"OR{b}_{int(round(th * 100))}".replace("-", "m")
                 orient[b][2].add((oname, th))
-                sec.append(f"{t:.9g},,{mat},{oname}")
-            L += sec
+                L.append(f"{t:.9g},,{mat},{oname}")
         for b, (a, bb, names) in orient.items():
             for oname, th in sorted(names):
                 L.append(f"*ORIENTATION, NAME={oname}, SYSTEM=RECTANGULAR")
@@ -630,52 +654,45 @@ class FEModel:
             for sname, bkey in self.struct_body.items():
                 if self.bodies[bkey]["type"] in bs.BODY_TYPES:
                     sn = self.skin[sname]
-                    sx = m.xyz[sn, 0]
-                    o = np.argsort(sx)
-                    body_x_index[sname] = (sn, sx, o)
+                    o = np.argsort(m.xyz[sn, 0])
+                    body_x_index[sname] = (sn[o], m.xyz[sn[o], 0])
 
             bgroups = {}
             for e in range(nb):
-                t = m.beam_dir[e]
-                c = m.beam_centroid[e]
-                sname = str(m.beam_struct[e])
+                t, c, sname = m.beam_dir[e], m.beam_centroid[e], str(m.beam_struct[e])
                 btype = self.bodies[self.struct_body[sname]]["type"]
                 if btype in bs.BODY_TYPES and sname in body_x_index:
-                    sn, sx, o = body_x_index[sname]
-                    k = o[np.searchsorted(sx[o], c[0] - 0.02):np.searchsorted(sx[o], c[0] + 0.02)]
-                    r = c - (m.xyz[sn[k]].mean(axis=0) if len(k) else c - np.array([0, 0, 1.0]))
+                    sn_s, sx_s = body_x_index[sname]
+                    i0, i1 = np.searchsorted(sx_s, [c[0] - 0.02, c[0] + 0.02])
+                    r = c - m.xyz[sn_s[i0:i1]].mean(axis=0) if i1 > i0 else np.array([0.0, 0.0, 1.0])
                     r[0] = 0.0
-                elif btype == "vtail":
-                    r = np.array([0.0, 1.0, 0.0])
                 else:
-                    r = np.array([0.0, 0.0, 1.0])
+                    r = np.array([0.0, 1.0, 0.0]) if btype == "vtail" else np.array([0.0, 0.0, 1.0])
                 if np.linalg.norm(r - r.dot(t) * t) < 1e-6:
                     r = np.eye(3)[np.argmin(np.abs(t))]
                 n1 = r - r.dot(t) * t
                 n1 /= np.linalg.norm(n1)
-                bkey_g = (m.beam_prop[e], *np.round(n1 * 6).astype(int))
-                bgroups.setdefault(bkey_g, []).append((self.beam_eid[e], n1))
+                bgroups.setdefault((m.beam_prop[e], *np.round(n1 * 6).astype(int)), []).append((self.beam_eid[e], n1))
 
             for i, (bkey_g, items) in enumerate(sorted(bgroups.items())):
                 p = m.properties[bkey_g[0]]
                 n1 = np.mean([n_ for _, n_ in items], axis=0)
                 name = f"B_{re.sub(r'[^A-Za-z0-9]', '', bkey_g[0])}_{i}"
-                eids = [e for e, _ in items]
-                L.append(f"*ELSET, ELSET={name}")
-                L += [",".join(map(str, eids[j:j + 12])) for j in range(0, len(eids), 12)]
+                add_elset(name, [e for e, _ in items])
                 L.append(f"*BEAM SECTION, ELSET={name}, MATERIAL={p['material']}_BEAM, SECTION={p['section']}")
                 d = p["dims"]
                 L.append({
                     "RECT": f"{d[0]:.9g},{d[1]:.9g}",
-                    "CIRC": f"{d[0]:.9g},{d[0]:.9g}",
+                    "CIRC": f"{2.0 * d[0]:.9g},{2.0 * d[0]:.9g}",
                     "PIPE": f"{d[0]:.9g},{d[0] - d[1]:.9g}",
                     "BOX":  f"{d[0]:.9g},{d[1]:.9g},{d[3]:.9g},{d[2]:.9g},{d[3]:.9g},{d[2]:.9g}",
                 }[p["section"]])
                 L.append(",".join(f"{v:.9g}" for v in n1 / np.linalg.norm(n1)))
 
-        L.append("*NORMAL")
-        for e, n_, v in self._normals():
-            L.append(f"{self.shell_eid[e]},{n_ + 1},{v[0]:.9g},{v[1]:.9g},{v[2]:.9g}")
+        normals = self._normals()
+        if normals:
+            L.append("*NORMAL")
+            L.extend(f"{self.shell_eid[e]},{n_ + 1},{v[0]:.9g},{v[1]:.9g},{v[2]:.9g}" for e, n_, v in normals)
         tied = {s for s, _ in self.ties}
         eqs = self.ties + [q for q in self.sliver_eq if q[0] not in tied]
         if eqs:
@@ -691,18 +708,16 @@ class FEModel:
         L.append("*BOUNDARY")
         for n_, dofs in self.supports:
             L += [f"{n_ + 1},{d},{d}" for d in dofs]
-        open(path, "w").write("\n".join(L) + "\n")
+        with open(path, "w") as f:
+            f.write("\n".join(L) + "\n")
 
     def _normals(self):
         m = self.m
         out = []
-        for key, n0 in self.planes.items():
-            if n0 is None:
-                continue
-            k = np.where((m.shell_struct == key[0]) & (m.shell_part == key[1]) & self.shell_keep)[0]
+        for k, n0 in self.planar_parts:
             for e in k:
                 v = n0 if m.shell_normal[e].dot(n0) >= 0 else -n0
-                out += [(e, n_, v) for n_ in m.shell_conn[e]]
+                out.extend((e, n_, v) for n_ in m.shell_conn[e])
         return out
 
     @staticmethod
@@ -716,8 +731,7 @@ class FEModel:
             L += ["*ELASTIC, TYPE=ENGINEERING CONSTANTS",
                   ",".join(f"{d[k]:.9g}" for k in ("E1", "E2", "E3", "nu12", "nu13", "nu23", "G12", "G13")),
                   f"{d['G23']:.9g},0."]
-        L += ["*DENSITY", f"{d['rho']:.9g}"]
-        return L
+        return L + ["*DENSITY", f"{d['rho']:.9g}"]
 
 
 def project_tri(p, t):
@@ -742,9 +756,11 @@ def write_case(path, F, beams):
             if abs(F[n, d]) > 1e-12:
                 L.append(f"{n + 1},{d + 1},{F[n, d]:.9g}")
     L += ["*NODE FILE, OUTPUT=2D", "U", "*NODE PRINT, NSET=NSUP, TOTALS=YES", "RF", "*EL PRINT, ELSET=SHELLS", "S"]
-    L += ["*EL PRINT, ELSET=BEAMS", "S"] if beams else []
+    if beams:
+        L += ["*EL PRINT, ELSET=BEAMS", "S"]
     L.append("*END STEP")
-    open(path, "w").write("\n".join(L) + "\n")
+    with open(path, "w") as f:
+        f.write("\n".join(L) + "\n")
 
 
 def run_ccx(d, name, threads):
@@ -752,9 +768,11 @@ def run_ccx(d, name, threads):
     env["PATH"] = os.pathsep.join(CCX_PATH + [env.get("PATH", "")])
     env["OMP_NUM_THREADS"] = str(threads)
     env["CCX_NPROC_EQUATION_SOLVER"] = str(threads)
-    with open(os.path.join(d, "ccx.log"), "w") as log:
+    log_path = os.path.join(d, "ccx.log")
+    with open(log_path, "w") as log:
         r = subprocess.run([CCX, "-i", name], cwd=d, env=env, stdout=log, stderr=subprocess.STDOUT)
-    txt = open(os.path.join(d, "ccx.log")).read()
+    with open(log_path) as f:
+        txt = f.read()
     if r.returncode != 0 or "Job finished" not in txt:
         err = [l for l in txt.splitlines() if "ERROR" in l.upper()][:5]
         raise RuntimeError(f"ccx failed in {d}: " + " | ".join(err))
@@ -762,46 +780,47 @@ def run_ccx(d, name, threads):
 
 def read_frd_disp(path, n):
     U = np.zeros((n, 3))
-    lines = open(path).read().splitlines()
-    i = next(k for k, l in enumerate(lines) if l.startswith(" -4  DISP"))
-    for l in lines[i + 1:]:
-        if l.startswith(" -3"):
-            break
-        if l.startswith(" -1") and int(l[3:13]) <= n:
-            U[int(l[3:13]) - 1] = [float(l[13 + 12 * j:25 + 12 * j]) for j in range(3)]
+    with open(path) as f:
+        for l in f:
+            if l.startswith(" -4  DISP"):
+                break
+        for l in f:
+            if l.startswith(" -3"):
+                break
+            if l.startswith(" -1"):
+                nid = int(l[3:13])
+                if nid <= n:
+                    U[nid - 1] = [float(l[13 + 12 * j:25 + 12 * j]) for j in range(3)]
     return U
 
 
 def read_dat(path):
     blocks, cur, rf = {}, None, {}
-    for l in open(path):
-        if "stresses (elem" in l:
-            cur = blocks.setdefault(re.search(r"for set (\S+)", l).group(1), [])
-            continue
-        if "forces (fx,fy,fz)" in l:
-            cur = None
-            continue
-        a = l.split()
-        if not a:
-            continue
-        if cur is not None and len(a) >= 8 and a[0].isdigit():
-            cur.append(a[:8])
-        elif cur is None and len(a) == 4 and a[0].isdigit():
-            rf[int(a[0])] = [float(v) for v in a[1:]]
+    with open(path) as f:
+        for l in f:
+            if "stresses (elem" in l:
+                cur = blocks.setdefault(re.search(r"for set (\S+)", l).group(1), [])
+                continue
+            if "forces (fx,fy,fz)" in l:
+                cur = None
+                continue
+            a = l.split()
+            if not a:
+                continue
+            if cur is not None and len(a) >= 8 and a[0].isdigit():
+                cur.append(tuple(map(float, a[:8])))
+            elif cur is None and len(a) == 4 and a[0].isdigit():
+                rf[int(a[0])] = [float(v) for v in a[1:]]
     return {k: np.array(v, float) for k, v in blocks.items()}, rf
 
 
 def tsai_wu(s1, s2, s12, a):
-    F1 = 1 / a["Xt"] - 1 / a["Xc"]
-    F2 = 1 / a["Yt"] - 1 / a["Yc"]
-    F11 = 1 / (a["Xt"] * a["Xc"])
-    F22 = 1 / (a["Yt"] * a["Yc"])
-    F66 = 1 / a["S"] ** 2
+    F1, F2 = 1 / a["Xt"] - 1 / a["Xc"], 1 / a["Yt"] - 1 / a["Yc"]
+    F11, F22, F66 = 1 / (a["Xt"] * a["Xc"]), 1 / (a["Yt"] * a["Yc"]), 1 / a["S"] ** 2
     F12 = -0.5 * math.sqrt(F11 * F22)
     A = F11 * s1 ** 2 + F22 * s2 ** 2 + F66 * s12 ** 2 + 2 * F12 * s1 * s2
     B = F1 * s1 + F2 * s2
-    R = np.where(A > 1e-30, (-B + np.sqrt(B ** 2 + 4 * A)) / (2 * np.maximum(A, 1e-30)), np.inf)
-    return np.where(np.isfinite(R), 1.0 / R, np.maximum(B, 0.0))
+    return 0.5 * (B + np.sqrt(np.maximum(B * B + 4.0 * A, 0.0)))
 
 
 def failure(fe, S, strength):
@@ -816,19 +835,23 @@ def failure(fe, S, strength):
     if s is not None and len(s):
         e = eid2shell[s[:, 0].astype(int)]
         layer = (s[:, 1].astype(int) - 1) // 6
+        mats_list = sorted(strength)
+        mat_id = {name: i for i, name in enumerate(mats_list)}
         props = sorted(set(m.shell_prop))
         nl = max(len(m.properties[p]["layers"]) for p in props)
-        table = np.array([[l[0] for l in m.properties[p]["layers"]] + [""] * (nl - len(m.properties[p]["layers"]))
-                          for p in props], dtype=object)
+        table = np.full((len(props), nl), -1, dtype=int)
+        for i, p in enumerate(props):
+            for j, (name, _, _) in enumerate(m.properties[p]["layers"]):
+                table[i, j] = mat_id.get(name, -1)
         pidx = np.searchsorted(props, m.shell_prop)
-        lay_mat = table[pidx[e], np.minimum(layer, nl - 1)].astype(str)
+        lay_id = table[pidx[e], np.minimum(layer, nl - 1)]
         val = np.zeros(len(s))
         is_face = np.zeros(len(s), bool)
-        for name in set(lay_mat):
-            a = strength.get(name)
-            k = lay_mat == name
-            if a is None:
+        for mid, name in enumerate(mats_list):
+            k = lay_id == mid
+            if not k.any():
                 continue
+            a = strength[name]
             s1, s2, s3, s12, s13, s23 = (s[k, 2 + i] for i in range(6))
             if a["kind"] == "ply":
                 val[k] = tsai_wu(s1, s2, s12, a)
@@ -850,25 +873,19 @@ def failure(fe, S, strength):
         t = m.beam_dir[e]
         sx = np.array([[b[:, 2], b[:, 5], b[:, 6]], [b[:, 5], b[:, 3], b[:, 7]], [b[:, 6], b[:, 7], b[:, 4]]]).transpose(2, 0, 1)
         ax = np.einsum("ni,nij,nj->n", t, sx, t)
-        lim_t = np.array([strength.get(m.properties[p]["material"], {}).get("Xt", np.inf) for p in m.beam_prop])[e]
-        lim_c = np.array([strength.get(m.properties[p]["material"], {}).get("Xc", np.inf) for p in m.beam_prop])[e]
-        np.maximum.at(fib, e, np.where(ax >= 0, ax / lim_t, -ax / lim_c))
+        lim_t = {p: strength.get(m.properties[p]["material"], {}).get("Xt", np.inf) for p in set(m.beam_prop)}
+        lim_c = {p: strength.get(m.properties[p]["material"], {}).get("Xc", np.inf) for p in set(m.beam_prop)}
+        lt = np.array([lim_t[p] for p in m.beam_prop[e]], dtype=float)
+        lc = np.array([lim_c[p] for p in m.beam_prop[e]], dtype=float)
+        np.maximum.at(fib, e, np.where(ax >= 0, ax / lt, -ax / lc))
     return fi, fi_face, fi_core, fib
-
-
-def element_groups(m):
-    gs = np.array([sm.part_group(s, p) for s, p in zip(m.shell_struct, m.shell_part)])
-    gb = np.array([sm.part_group(s, p) for s, p in zip(m.beam_struct, m.beam_part)])
-    return gs, gb
 
 
 def run_case(fe, case, aero, rcfg, threads, rerun, groups, key):
     d = os.path.join(sm.WORK, "fea", "cases", case["name"])
     res_file = os.path.join(d, "result.json")
     npz = os.path.join(d, "result.npz")
-    m = fe.m
-    q = case["q"]
-    fos = rcfg["fos"]
+    m, q, fos = fe.m, case["q"], rcfg["fos"]
     if not rerun and os.path.isfile(npz):
         with np.load(npz) as r:
             meta = json.loads(str(r["meta"]))
@@ -880,7 +897,7 @@ def run_case(fe, case, aero, rcfg, threads, rerun, groups, key):
     f = aero["f"] * q
     fz = float(f[:, 2].sum())
     Fa = fe.map_aero(f * fos, aero["centroid"])
-    Fi, inert = fe.inertia(Fa)
+    Fi, n_z = fe.inertia(Fa)
     F = Fa + Fi
     write_case(os.path.join(d, "case.inp"), F, len(m.beam_conn) > 0)
     t0 = time.time()
@@ -888,17 +905,15 @@ def run_case(fe, case, aero, rcfg, threads, rerun, groups, key):
     U = read_frd_disp(os.path.join(d, "case.frd"), len(m.xyz))
     S, rf = read_dat(os.path.join(d, "case.dat"))
     fi, fi_face, fi_core, fib = failure(fe, S, rcfg["strength"])
-    os.remove(os.path.join(d, "case.dat"))
-    for junk in ("spooles.out", "case.cvg", "case.sta", "case.12d", "case.frd"):
+    for junk in ("case.dat", "spooles.out", "case.cvg", "case.sta", "case.12d", "case.frd"):
         p = os.path.join(d, junk)
         if os.path.exists(p):
             os.remove(p)
-    meta = dict(key=key, fz=fz, fos=fos, n_z=inert["n_z"], ccx_seconds=round(time.time() - t0, 1),
+    meta = dict(key=key, fz=fz, fos=fos, n_z=n_z, ccx_seconds=round(time.time() - t0, 1),
                 reaction_max=max((abs(v) for r_ in rf.values() for v in r_), default=0.0))
-    np.savez_compressed(npz, U=U, F=F, Fa=Fa, fi=fi, fi_face=fi_face, fi_core=fi_core, fib=fib,
-                        meta=json.dumps(meta))
-    with np.load(npz) as r:
-        return evaluate(fe, case, groups, r, meta, res_file)
+    data = dict(U=U, F=F, Fa=Fa, fi=fi, fi_face=fi_face, fi_core=fi_core, fib=fib)
+    np.savez_compressed(npz, **data, meta=json.dumps(meta))
+    return evaluate(fe, case, groups, data, meta, res_file)
 
 
 def evaluate(fe, case, groups, r, meta, res_file):
@@ -929,27 +944,24 @@ def evaluate(fe, case, groups, r, meta, res_file):
 
     best = (-1.0, None)
     for g in dict.fromkeys(np.r_[gs, gb]):
-        ks = (gs == g) & fe.good
-        kb = gb == g
+        ks, kb = (gs == g) & fe.good, gb == g
         v = max(fi[ks].max() if ks.any() else 0.0, fib[kb].max() if kb.any() else 0.0)
         res[f"FI {g}"] = round(float(v), 4)
         if v > best[0]:
             best = (v, g)
-    res["max_FI"] = round(float(best[0]), 4)
-    res["max_FI_group"] = best[1]
-    allfi = np.r_[np.where(fe.good, fi, 0), fib]
-    k = int(np.argmax(allfi))
+    res["max_FI"], res["max_FI_group"] = round(float(best[0]), 4), best[1]
+    k = int(np.argmax(np.r_[np.where(fe.good, fi, 0), fib]))
     loc = m.shell_centroid[k] if k < len(fi) else m.beam_centroid[k - len(fi)]
     res["max_FI_at"] = [round(float(v), 3) for v in loc]
     res["max_FI_face"] = round(float(fi_face[fe.good].max()) if fe.good.any() else 0.0, 4)
     res["max_FI_core"] = round(float(fi_core[fe.good].max()) if fe.good.any() else 0.0, 4)
     res["max_FI_beam"] = round(float(fib.max()) if len(fib) else 0.0, 4)
     res["max_FI_raw"] = round(float(fi[fe.shell_keep].max()) if fe.shell_keep.any() else 0.0, 4)
-    json.dump(res, open(res_file, "w"), indent=1)
+    sm.write_json(res_file, res)
     return res
 
 
-def write_vtu(fe, case, r, path):
+def write_vtu(fe, groups, r, path):
     import vtk
     from vtk.util import numpy_support as ns
     m = fe.m
@@ -960,15 +972,15 @@ def write_vtu(fe, case, r, path):
     shells = np.where(fe.shell_keep)[0]
     for e in shells:
         g.InsertNextCell(vtk.VTK_QUADRATIC_TRIANGLE, 6, [int(n) for n in m.shell_conn[e]])
-    for e in range(len(m.beam_conn)):
-        c = m.beam_conn[e]
+    for c in m.beam_conn:
         g.InsertNextCell(vtk.VTK_QUADRATIC_EDGE, 3, [int(c[0]), int(c[2]), int(c[1])])
-    gs, gb = element_groups(m)
+    gs, gb = groups
     names = list(dict.fromkeys(np.r_[gs, gb]))
+    name_idx = {n: i for i, n in enumerate(names)}
     cell = dict(FI=np.r_[r["fi"][shells], r["fib"]], FI_face=np.r_[r["fi_face"][shells], r["fib"]],
                 FI_core=np.r_[r["fi_core"][shells], np.zeros(len(r["fib"]))],
-                group=np.r_[[names.index(x) for x in gs[shells]], [names.index(x) for x in gb]].astype(float),
-                thickness=np.r_[[m.thickness(p) for p in m.shell_prop[shells]], np.zeros(len(r["fib"]))],
+                group=np.r_[[name_idx[x] for x in gs[shells]], [name_idx[x] for x in gb]].astype(float),
+                thickness=np.r_[m.shell_thickness[shells], np.zeros(len(r["fib"]))],
                 assessed=np.r_[fe.good[shells], np.ones(len(r["fib"]), bool)].astype(float))
     for k, v in cell.items():
         a = ns.numpy_to_vtk(np.ascontiguousarray(v, float), deep=True)
@@ -983,25 +995,23 @@ def write_vtu(fe, case, r, path):
     w.SetInputData(g)
     w.SetDataModeToBinary()
     w.Write()
-    open(path.replace(".vtu", "_groups.txt"), "w").write("\n".join(f"{i} {n}" for i, n in enumerate(names)) + "\n")
+    with open(path.replace(".vtu", "_groups.txt"), "w") as f:
+        f.write("\n".join(f"{i} {n}" for i, n in enumerate(names)) + "\n")
 
 
 def fi_cmap():
-    base = plt.get_cmap("turbo")(np.linspace(0.0, 0.88, 256))
-    cm = matplotlib.colors.ListedColormap(base, name="fi_turbo")
+    cm = matplotlib.colors.ListedColormap(plt.get_cmap("turbo")(np.linspace(0.0, 0.88, 256)), name="fi_turbo")
     cm.set_bad("0.6")
     cm.set_over("#d60000")
     return cm
 
 
-def draw_shells(ax, fe, values, view, cmap, vmin, vmax, deform=None):
+def draw_shells(ax, fe, values, view, cmap, vmin, vmax):
     m = fe.m
-    xyz = m.xyz if deform is None else m.xyz + deform
     shells = np.where(fe.shell_keep)[0]
-    pts = xyz[m.shell_conn[shells, :3]][:, :, list(view)]
+    pts = m.xyz[m.shell_conn[shells, :3]][:, :, list(view)]
     d1, d2 = pts[:, 1] - pts[:, 0], pts[:, 2] - pts[:, 0]
-    proj = 0.5 * np.abs(d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0])
-    edge = proj < 0.2 * m.shell_area[shells]
+    edge = 0.5 * np.abs(d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]) < 0.2 * m.shell_area[shells]
     cm = cmap.copy() if isinstance(cmap, matplotlib.colors.Colormap) else plt.get_cmap(cmap).copy()
     cm.set_bad("0.6")
     v = values[shells]
@@ -1072,12 +1082,10 @@ def case_plots(fe, case, res, r, out, umax):
 
 def summary_plots(rows, out):
     rows = sorted(rows, key=lambda r: (r["mach"], -r["n_target"]))
-    names = [r["case"] for r in rows]
     x = np.arange(len(rows))
     groups = [k for k in rows[0] if k.startswith("FI ")]
     fig, ax = plt.subplots(figsize=(max(12, 0.3 * len(rows)), 6))
-    ymax = 1.05
-    fail_x, fail_y = [], []
+    ymax, fail_x, fail_y = 1.05, [], []
     for g in groups:
         ys = [r.get(g, 0) for r in rows]
         ymax = max(ymax, max(ys) * 1.08)
@@ -1091,7 +1099,7 @@ def summary_plots(rows, out):
     if fail_x:
         ax.scatter(fail_x, fail_y, color="#d60000", s=28, zorder=5)
     ax.set_ylim(0.0, ymax)
-    ax.set_xticks(x, names, rotation=90, fontsize=7)
+    ax.set_xticks(x, [r["case"] for r in rows], rotation=90, fontsize=7)
     ax.set_ylabel("max failure index (ultimate load)")
     ax.legend(fontsize=7, ncol=3)
     ax.grid(alpha=0.3)
@@ -1103,16 +1111,13 @@ def vn_plot(rows, low_fz, weight, rcfg, conds, out):
     rho0 = 1.225
     a0, a1 = rcfg["alpha_start"]
     amax = rcfg["alpha_max"]
-    n_pos = max(rcfg["load_factors"])
-    n_neg = min(rcfg["load_factors"])
+    n_pos, n_neg = max(rcfg["load_factors"]), min(rcfg["load_factors"])
     slope = (low_fz[1] - low_fz[0]) / (a1 - a0)
-    f_pos = low_fz[0] + slope * (amax - a0)
-    f_neg = low_fz[0] + slope * (-amax - a0)
+    f_pos, f_neg = low_fz[0] + slope * (amax - a0), low_fz[0] + slope * (-amax - a0)
     vmax = math.sqrt(2 * max(c["q"] for c in conds) / rho0)
     v = np.linspace(0, vmax, 400)
     q = 0.5 * rho0 * v ** 2
-    up = np.minimum(n_pos, q * f_pos / weight)
-    lo = np.maximum(n_neg, q * f_neg / weight)
+    up, lo = np.minimum(n_pos, q * f_pos / weight), np.maximum(n_neg, q * f_neg / weight)
 
     fig, ax = plt.subplots(figsize=(12, 7.5))
     ax.fill_between(v, lo, up, color="0.93", lw=0)
@@ -1156,9 +1161,8 @@ def vn_plot(rows, low_fz, weight, rcfg, conds, out):
     ax.set_ylim(min(n_neg, n.min()) - 2.6, max(n_pos, n.max()) + 2.6)
     ax.set_xlabel("equivalent airspeed [m/s]")
     ax.set_ylabel("limit load factor n")
-    aero_label = "+".join(rcfg["aero_geoms"])
-    ax.set_title(f"V-n diagram, MTOW {rcfg['mtow']:g} kg ({aero_label} VSPAERO lift; stall line from M{conds[0]['mach']:g} "
-                 f"lift slope at +-{amax:g} deg)")
+    ax.set_title(f"V-n diagram, MTOW {rcfg['mtow']:g} kg ({'+'.join(rcfg['aero_geoms'])} VSPAERO lift; stall line from "
+                 f"M{conds[0]['mach']:g} lift slope at +-{amax:g} deg)")
     ax.grid(alpha=0.25)
     for s in ("top", "right"):
         ax.spines[s].set_visible(False)
@@ -1178,6 +1182,10 @@ def write_summary(rows, fe, rcfg, out):
     lf_str = " / ".join(f"{n:+g}" for n in rcfg["load_factors"])
     tie_str = (f"{len(fe.ties)} nodes (surface gap median {1e3 * np.median(fe.tie_gap):.2f} mm, max {1e3 * fe.tie_gap.max():.2f} mm)"
                if len(fe.tie_gap) else "0 nodes")
+    tip_cols = [k for k in keys if k.endswith(("_tip_dz_mm", "_tip_mm"))]
+    hdr = ["case", "vspaero_mach", "alpha", "alpha_capped", "n_limit", "vspaero_Fz_N", "applied_aero_Fz_N", "n_ult",
+           *tip_cols, "max_U_mm", "max_FI", "max_FI_group", "max_FI_face", "max_FI_core", "max_FI_beam",
+           "max_FI_raw", "reaction_max_N"]
     L = [f"Structural cases: {len(rows)}, limit load factors {lf_str}, FoS {rcfg['fos']}, MTOW {rcfg['mtow']} kg, "
          f"CG x {rcfg['cg_x']} m",
          f"Aero geoms: {', '.join(rcfg['aero_geoms'])} (S_ref {rcfg['s_ref']:.4g} m2, c_ref {rcfg['c_ref']:.4g} m, "
@@ -1191,23 +1199,16 @@ def write_summary(rows, fe, rcfg, out):
          "Failure index: Tsai-Wu strength ratio inverse for plies, max(shear/S, tension/Xt, compression/Xc) for core, "
          "von Mises / allowable for isotropic shells, axial/allowable for beams; FI >= 1 fails at ultimate load (FoS included).",
          f"Shell elements with height < {SLIVER_RATIO} x laminate thickness ({int((fe.shell_keep & ~fe.good).sum())} elements, "
-         "mostly web ends and rib/spar crossings) are excluded from FI; max_FI_raw includes them.", ""]
-    tip_cols = [k for k in keys if k.endswith(("_tip_dz_mm", "_tip_mm"))]
-    hdr = ["case", "vspaero_mach", "alpha", "alpha_capped", "n_limit", "vspaero_Fz_N", "applied_aero_Fz_N", "n_ult",
-           *tip_cols, "max_U_mm", "max_FI", "max_FI_group", "max_FI_face", "max_FI_core", "max_FI_beam",
-           "max_FI_raw", "reaction_max_N"]
-    wd = [max(len(h), *(len(str(r[h])) for r in rows)) for h in hdr]
-    L.append("  ".join(h.rjust(w) for h, w in zip(hdr, wd)))
-    L += ["  ".join(str(r[h]).rjust(w) for h, w in zip(hdr, wd)) for r in rows]
-    L.append("")
-    L.append("Critical case per group")
+         "mostly web ends and rib/spar crossings) are excluded from FI; max_FI_raw includes them.", "",
+         sm.format_table([[r[h] for h in hdr] for r in rows], hdr, sep=False), "", "Critical case per group"]
     for g in [k for k in keys if k.startswith("FI ")]:
         r = max(rows, key=lambda r: r[g])
         L.append(f"  {g[3:]:28s} FI {r[g]:8.4f}  ({r['case']})")
     worst = max(rows, key=lambda r: r["max_FI"])
     L.append(f"Overall worst: {worst['case']} FI {worst['max_FI']} in {worst['max_FI_group']} at {worst['max_FI_at']}")
     text = "\n".join(L) + "\n"
-    open(os.path.join(out, "summary.txt"), "w").write(text)
+    with open(os.path.join(out, "summary.txt"), "w") as f:
+        f.write(text)
     print(text)
 
 
@@ -1229,30 +1230,35 @@ def main():
     ap.add_argument("--aero-only", action="store_true")
     args = ap.parse_args()
 
-    vsp3 = args.vsp3 if args.vsp3 is not None else sm.ensure_built(args.inputs, sm.DEFAULT_VSP3, force=args.rebuild)
-    rcfg = load_run_config(args.inputs, vsp3, args)
+    cfg = bs.load_inputs(args.inputs)
+    vsp3 = args.vsp3 if args.vsp3 is not None else sm.ensure_built(args.inputs, sm.DEFAULT_VSP3, force=args.rebuild, cfg=cfg)
+    rcfg = load_run_config(cfg, vsp3, args)
     conds = flight_conditions(rcfg)
-    cases = load_cases(rcfg, args.cases)
-    model = sm.Model(vsp3, force_mesh=args.remesh)
-    print(f"model: {len(model.xyz)} nodes, {len(model.shell_conn)} shells, {len(model.beam_conn)} beams", flush=True)
+    cases = load_cases(conds, rcfg["load_factors"], args.cases)
 
-    aero = Aero(vsp3, rcfg, os.cpu_count() or 1, args.rerun_aero)
+    aero = Aero(vsp3, rcfg, args.rerun_aero)
+    extra = [] if args.aero_only else [(conds[0], a) for a in rcfg["alpha_start"]]
+    trimmed, extra_res = aero.trim_all(cases, extra)
     for c in cases:
-        p = aero.trim(c)
+        p = trimmed[c["name"]]
         c.update(alpha=p["alpha"], capped=p["capped"], vspaero_mach=p["mach_used"], aero_dir=p["dir"],
                  n_limit=p["fz_unit_q"] * c["q"] / aero.weight)
         print(f"trim {c['name']}: alpha {c['alpha']:g} deg, n_limit {c['n_limit']:+.3f}"
               + (f" (alpha limit {rcfg['alpha_max']:g} deg)" if c["capped"] else ""), flush=True)
     if args.aero_only:
         return
+    low_fz = [p["fz_unit_q"] for p in extra_res]
+
+    model = sm.Model(vsp3, force_mesh=args.remesh)
+    print(f"model: {len(model.xyz)} nodes, {len(model.shell_conn)} shells, {len(model.beam_conn)} beams", flush=True)
 
     fe = FEModel(model, rcfg["bodies"], rcfg["mtow"], rcfg["cg_x"])
     fea_dir = os.path.join(sm.WORK, "fea")
     os.makedirs(fea_dir, exist_ok=True)
     fe.write_model(os.path.join(fea_dir, "model.inp"))
     print(f"FE model: {len(fe.ties)} tied nodes, structure {fe.struct_mass:.3f} kg, CG {np.round(fe.cg, 3)}", flush=True)
-    groups = element_groups(model)
-    strength_hash = sm.hashlib.md5(json.dumps(rcfg["strength"], sort_keys=True).encode()).hexdigest()[:12]
+    groups = model.element_groups()
+    strength_hash = hashlib.md5(json.dumps(rcfg["strength"], sort_keys=True).encode()).hexdigest()[:12]
     key = f"{model.defs['key']}|{FE_VERSION}|{rcfg['fos']}|{rcfg['mtow']}|{rcfg['cg_x']}|{strength_hash}"
 
     def job(c):
@@ -1269,8 +1275,7 @@ def main():
     os.makedirs(out, exist_ok=True)
     write_summary(rows, fe, rcfg, out)
     summary_plots(rows, out)
-    low = conds[0]
-    vn_plot(rows, [aero.point(low, a)["fz_unit_q"] for a in rcfg["alpha_start"]], aero.weight, rcfg, conds, out)
+    vn_plot(rows, low_fz, aero.weight, rcfg, conds, out)
     if args.plots != "none":
         pick = rows if args.plots == "all" else sorted(rows, key=lambda r: -r["max_FI"])[:3]
         for r in pick:
@@ -1279,7 +1284,7 @@ def main():
                 data = dict(npz_data)
             case_dir = os.path.join(out, "cases", c["name"])
             case_plots(fe, c, r, data, case_dir, max(x["max_U_mm"] for x in rows) / 1e3)
-            write_vtu(fe, c, data, os.path.join(case_dir, f"{c['name']}.vtu"))
+            write_vtu(fe, groups, data, os.path.join(case_dir, f"{c['name']}.vtu"))
     print(f"results in {out}")
 
 

@@ -5,20 +5,6 @@ import numpy as np
 import build_structure as bs
 import structure_model as sm
 
-def inertia(m, x, cg):
-    d = x - cg
-    I = np.zeros((3, 3))
-    r2 = (d ** 2).sum(axis=1)
-    for i in range(3):
-        for j in range(3):
-            I[i, j] = np.sum(m * ((r2 if i == j else 0.0) - d[:, i] * d[:, j]))
-    return I
-
-def table(rows, headers):
-    w = [max(len(str(h)), *(len(str(r[i])) for r in rows)) if rows else len(str(h)) for i, h in enumerate(headers)]
-    left = {0, len(headers) - 1} if headers[-1] == "definition" else {0}
-    line = lambda r: "  ".join(str(c).ljust(w[i]) if i in left else str(c).rjust(w[i]) for i, c in enumerate(r))
-    return "\n".join([line(headers), line(["-" * k for k in w])] + [line(r) for r in rows])
 
 def format_beam_def(p):
     sec, d = p["section"], p["dims"]
@@ -37,42 +23,41 @@ def format_beam_def(p):
 
 def report(model, mtow=None):
     m = np.r_[model.shell_mass, model.beam_mass]
-    x = np.r_[model.shell_centroid, model.beam_centroid] if len(model.beam_mass) else model.shell_centroid
+    x = np.r_[model.shell_centroid, model.beam_centroid]
     struct = np.r_[model.shell_struct, model.beam_struct]
     part = np.r_[model.shell_part, model.beam_part]
     total = m.sum()
     cg = (m[:, None] * x).sum(axis=0) / total
-    I = inertia(m, x, cg)
+    I = sm.inertia_tensor(m, x, cg)
 
-    out = [f"Structural mass properties: {model.defs['vsp3']}", ""]
-    out.append(f"Total structural mass   {total:9.4f} kg")
-    out.append(f"CG (x, y, z)            {cg[0]:9.4f} {cg[1]:9.4f} {cg[2]:9.4f} m")
-    out.append("Inertia about CG [kg m2]")
-    for i, a in enumerate("xyz"):
-        out.append(f"  I{a}x {I[i, 0]:10.5f}   I{a}y {I[i, 1]:10.5f}   I{a}z {I[i, 2]:10.5f}")
+    out = [
+        f"Structural mass properties: {model.defs['vsp3']}", "",
+        f"Total structural mass   {total:9.4f} kg",
+        f"CG (x, y, z)            {cg[0]:9.4f} {cg[1]:9.4f} {cg[2]:9.4f} m",
+        "Inertia about CG [kg m2]",
+        *(f"  I{a}x {I[i, 0]:10.5f}   I{a}y {I[i, 1]:10.5f}   I{a}z {I[i, 2]:10.5f}" for i, a in enumerate("xyz")),
+    ]
     if mtow:
         out.append(f"Share of MTOW {mtow:g} kg   {100 * total / mtow:6.2f} %  (non-structural mass {mtow - total:.3f} kg)")
     out.append("")
 
-    out.append("By structure")
     rows = []
     for s in dict.fromkeys(struct):
         k = struct == s
-        c = (m[k, None] * x[k]).sum(axis=0) / m[k].sum()
-        rows.append([s, f"{m[k].sum():.4f}", f"{100 * m[k].sum() / total:.1f}", f"{c[0]:.3f}", f"{c[2]:.3f}"])
-    out += [table(rows, ["structure", "mass kg", "%", "x_cg m", "z_cg m"]), ""]
+        ms = m[k].sum()
+        c = (m[k, None] * x[k]).sum(axis=0) / ms
+        rows.append([s, f"{ms:.4f}", f"{100 * ms / total:.1f}", f"{c[0]:.3f}", f"{c[2]:.3f}"])
+    out += ["By structure", sm.format_table(rows, ["structure", "mass kg", "%", "x_cg m", "z_cg m"], left=(0,)), ""]
 
-    out.append("By part type")
-    groups = np.array([sm.part_group(s, p) for s, p in zip(struct, part)])
+    groups = np.concatenate(model.element_groups())
     rows = []
     for g in dict.fromkeys(groups):
         k = groups == g
-        rows.append([g, int(len(set(part[k]))), f"{m[k].sum():.4f}", f"{100 * m[k].sum() / total:.1f}"])
-    out += [table(rows, ["group", "parts", "mass kg", "%"]), ""]
+        mg = m[k].sum()
+        rows.append([g, len(set(part[k])), f"{mg:.4f}", f"{100 * mg / total:.1f}"])
+    out += ["By part type", sm.format_table(rows, ["group", "parts", "mass kg", "%"], left=(0,)), ""]
 
-    out.append("By part")
     rows = []
-    ns = len(model.shell_mass)
     for s in dict.fromkeys(struct):
         for p in dict.fromkeys(part[struct == s]):
             ks = (model.shell_struct == s) & (model.shell_part == p)
@@ -85,22 +70,21 @@ def report(model, mtow=None):
                 prop = model.beam_prop[kb][0]
                 rows.append([f"{s}:{p}", prop, f"{model.beam_length[kb].sum():.3f} m",
                              model.properties[prop]["section"], f"{model.beam_mass[kb].sum():.4f}"])
-    out += [table(rows, ["part", "property", "size", "t / section", "mass kg"]), ""]
+    out += ["By part", sm.format_table(rows, ["part", "property", "size", "t / section", "mass kg"], left=(0,)), ""]
 
-    out.append("By material (laminates split into their layers)")
     mat = collections.defaultdict(float)
-    for prop, area in zip(model.shell_prop, model.shell_area):
+    for prop in dict.fromkeys(model.shell_prop):
+        area = model.shell_area[model.shell_prop == prop].sum()
         for name, t, _ in model.properties[prop]["layers"]:
             mat[name] += area * t * model.materials[name]["rho"]
-    for prop, mb in zip(model.beam_prop, model.beam_mass):
-        mat[model.properties[prop]["material"]] += mb
+    for prop in dict.fromkeys(model.beam_prop):
+        mat[model.properties[prop]["material"]] += model.beam_mass[model.beam_prop == prop].sum()
     rows = [[k, f"{model.materials[k]['rho']:.0f}", f"{v:.4f}", f"{100 * v / total:.1f}"] for k, v in mat.items()]
-    out += [table(rows, ["material", "rho kg/m3", "mass kg", "%"]), ""]
+    out += ["By material (laminates split into their layers)",
+            sm.format_table(rows, ["material", "rho kg/m3", "mass kg", "%"], left=(0,)), ""]
 
-    out.append("Layups")
     rows = []
-    used = set(model.shell_prop) | set(model.beam_prop)
-    for name in sorted(used):
+    for name in sorted(set(model.shell_prop) | set(model.beam_prop)):
         p = model.properties[name]
         if p["kind"] == "shell":
             lay = " / ".join(f"{n} {1e3 * t:.2f}mm@{th:g}" for n, t, th in p["layers"])
@@ -108,8 +92,9 @@ def report(model, mtow=None):
         else:
             rows.append([name, f"{model.beam_area(name) * model.materials[p['material']]['rho']:.4f} kg/m",
                          format_beam_def(p)])
-    out += [table(rows, ["property", "mass", "definition"]), ""]
+    out += ["Layups", sm.format_table(rows, ["property", "mass", "definition"], left=(0, 2)), ""]
     return "\n".join(out)
+
 
 def main():
     ap = argparse.ArgumentParser(description="Mass breakdown of the OpenVSP FEA structures built from inputs/inputs.json")
@@ -120,16 +105,16 @@ def main():
     ap.add_argument("--rebuild", action="store_true", help="Force rebuild of structural vsp3 before meshing")
     ap.add_argument("--remesh", action="store_true")
     a = ap.parse_args()
-    mtow = a.mtow
-    if mtow is None and os.path.isfile(a.inputs):
-        cfg = bs.load_inputs(a.inputs)
-        mtow = cfg.get("aircraft", {}).get("mtow_kg")
-    model = sm.Model(a.vsp3, force_mesh=a.remesh, inputs_path=a.inputs, force_build=a.rebuild)
+    cfg = bs.load_inputs(a.inputs) if (a.vsp3 is None or a.mtow is None) and os.path.isfile(a.inputs) else None
+    mtow = a.mtow if a.mtow is not None else (cfg.get("aircraft", {}).get("mtow_kg") if cfg else None)
+    model = sm.Model(a.vsp3, force_mesh=a.remesh, inputs_path=a.inputs, force_build=a.rebuild, cfg=cfg)
     text = report(model, mtow)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    open(a.out, "w").write(text + "\n")
+    with open(a.out, "w") as f:
+        f.write(text + "\n")
     print(text)
     print(f"wrote {a.out}")
+
 
 if __name__ == "__main__":
     main()
