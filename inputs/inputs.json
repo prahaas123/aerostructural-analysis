@@ -1,0 +1,315 @@
+{
+  "model": "model.vsp3",
+
+  "aircraft": {
+    "mtow_kg": 20.0,
+    "cg_x_m": 0.755,
+    "reference": {
+      "S_ref_m2": 0.494,
+      "c_ref_m": 0.503,
+      "b_ref_m": 1.107
+    }
+  },
+
+  "loads": {
+    "load_factors": [6.0, -3.0],
+    "fos": 1.5,
+    "alpha_max_deg": 12.0,
+    "alpha_start_deg": [0.0, 2.0]
+  },
+
+  "flight_conditions": [
+    { "mach": 0.1, "altitude_m": 0 },
+    { "mach": 0.2, "altitude_m": 1375 },
+    { "mach": 0.3, "altitude_m": 2750 },
+    { "mach": 0.4, "altitude_m": 4125 },
+    { "mach": 0.5, "altitude_m": 5500 },
+    { "mach": 0.6, "altitude_m": 6875 },
+    { "mach": 0.7, "altitude_m": 8250 },
+    { "mach": 0.8, "altitude_m": 9625 },
+    { "mach": 0.9, "altitude_m": 11000 },
+    { "mach": 1.1, "altitude_m": 11000 },
+    { "mach": 1.2, "altitude_m": 11000 },
+    { "mach": 1.3, "altitude_m": 12333 },
+    { "mach": 1.4, "altitude_m": 13667 },
+    { "mach": 1.5, "altitude_m": 15000 }
+  ],
+
+  "bodies": {
+    "fuselage": { "geom": "Fuselage", "type": "fuselage", "aero": false, "attach_to": null },
+    "wing":     { "geom": "Wing",     "type": "wing",     "aero": true,  "attach_to": "fuselage" },
+    "vtail":    { "geom": "VTail",    "type": "vtail",    "aero": false, "attach_to": "fuselage" },
+    "htail":    null
+  },
+
+  "materials": {
+    "CF_Woven": {
+      "type": "orthotropic",
+      "rho_kg_m3": 1500,
+      "E1_MPa": 60000, "E2_MPa": 60000, "E3_MPa": 8000,
+      "G12_MPa": 4500, "G13_MPa": 3000, "G23_MPa": 3000,
+      "nu12": 0.05, "nu13": 0.30, "nu23": 0.30,
+      "failure": { "criterion": "tsai_wu", "Xt_MPa": 600, "Xc_MPa": 570, "Yt_MPa": 600, "Yc_MPa": 570, "S_MPa": 90 }
+    },
+    "CF_UD": {
+      "type": "orthotropic",
+      "rho_kg_m3": 1550,
+      "E1_MPa": 125000, "E2_MPa": 8500, "E3_MPa": 8500,
+      "G12_MPa": 4500, "G13_MPa": 4500, "G23_MPa": 3000,
+      "nu12": 0.30, "nu13": 0.30, "nu23": 0.45,
+      "failure": { "criterion": "tsai_wu", "Xt_MPa": 2000, "Xc_MPa": 1200, "Yt_MPa": 50, "Yc_MPa": 200, "S_MPa": 80 }
+    },
+    "Foam_PMI_71": {
+      "type": "isotropic",
+      "rho_kg_m3": 75,
+      "E_MPa": 105,
+      "nu": 0.25,
+      "failure": { "criterion": "core", "Xt_MPa": 2.2, "Xc_MPa": 1.5, "S_MPa": 1.3 }
+    },
+    "CF_Pultruded": {
+      "type": "isotropic",
+      "rho_kg_m3": 1550,
+      "E_MPa": 120000,
+      "nu": 0.30,
+      "failure": { "criterion": "axial", "Xt_MPa": 1500, "Xc_MPa": 1000 }
+    },
+    "CF_Woven_Beam": {
+      "type": "isotropic",
+      "rho_kg_m3": 1500,
+      "E_MPa": 55000,
+      "nu": 0.10,
+      "failure": { "criterion": "axial", "Xt_MPa": 600, "Xc_MPa": 570 }
+    },
+    "Al_7075_T6": {
+      "type": "isotropic",
+      "rho_kg_m3": 2810,
+      "E_MPa": 71700,
+      "nu": 0.33,
+      "failure": { "criterion": "von_mises", "Xt_MPa": 503, "Xc_MPa": 503 }
+    }
+  },
+
+  "sections": {
+    "Wing_Skin_4ply": {
+      "kind": "laminate",
+      "plies": [
+        { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 45 },
+        { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 45 },
+        { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 0 }
+      ]
+    },
+    "Fuse_Skin": {
+      "kind": "laminate",
+      "plies": [
+        { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 45 },
+        { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 0 }
+      ]
+    },
+    "Fin_Skin": {
+      "kind": "laminate",
+      "plies": [
+        { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 45 }
+      ]
+    },
+    "Wing_Spar_Heavy": {
+      "kind": "laminate",
+      "plies": [
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 45 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "Foam_PMI_71", "t_mm": 4.00, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 45 }
+      ]
+    },
+    "Wing_Spar_Heavy2": {
+      "kind": "laminate",
+      "plies": [
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 45 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "Foam_PMI_71", "t_mm": 4.00, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 45 }
+      ]
+    },
+    "Wing_Rib_Heavy": {
+      "kind": "laminate",
+      "plies": [
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 45 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "Foam_PMI_71", "t_mm": 3.00, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 45 }
+      ]
+    },
+    "Fin_Web": {
+      "kind": "laminate",
+      "plies": [
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 45 },
+        { "material": "Foam_PMI_71", "t_mm": 3.00, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 45 }
+      ]
+    },
+    "Bulkhead": {
+      "kind": "laminate",
+      "plies": [
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 45 },
+        { "material": "Foam_PMI_71", "t_mm": 6.00, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 45 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 }
+      ]
+    },
+    "Longeron": {
+      "kind": "beam",
+      "shape": "rect",
+      "material": "CF_Pultruded",
+      "height_mm": 6.0,
+      "width_mm": 3.0
+    },
+    "Frame": {
+      "kind": "beam",
+      "shape": "rect",
+      "material": "CF_Woven_Beam",
+      "height_mm": 12.0,
+      "width_mm": 2.0
+    },
+
+    "Example_Al_Sheet": {
+      "kind": "shell",
+      "material": "Al_7075_T6",
+      "t_mm": 1.0
+    },
+    "Example_Spar_Cap": {
+      "kind": "beam",
+      "shape": "rect",
+      "material": "CF_Pultruded",
+      "height_mm": 2.0,
+      "width_mm": 12.0
+    },
+    "Example_IBeam_Spar": {
+      "kind": "i_beam",
+      "web": "Wing_Spar_Heavy",
+      "cap": "Example_Spar_Cap"
+    },
+    "Example_CChannel_Rib": {
+      "kind": "c_channel",
+      "web": "Wing_Rib_Heavy",
+      "cap": "Example_Spar_Cap"
+    },
+    "Example_Tube_Beam": {
+      "kind": "beam",
+      "shape": "pipe",
+      "material": "CF_Pultruded",
+      "outer_radius_mm": 8.0,
+      "wall_mm": 1.5
+    },
+    "Example_Box_Beam": {
+      "kind": "beam",
+      "shape": "box",
+      "material": "Al_7075_T6",
+      "height_mm": 15.0,
+      "width_mm": 10.0,
+      "t_flange_mm": 1.5,
+      "t_web_mm": 1.5
+    },
+    "Example_Rod_Beam": {
+      "kind": "beam",
+      "shape": "circ",
+      "material": "CF_Pultruded",
+      "radius_mm": 4.0
+    }
+  },
+
+  "structures": {
+    "wing": {
+      "mesh": { "base_len_m": 0.020, "min_len_m": 0.003, "max_gap_m": 0.0010, "grow_ratio": 1.3 },
+      "skin": "Wing_Skin_4ply",
+      "root_trim": { "pos_m": 0.070 },
+      "cutouts": [
+        { "name": "Elevon_Cutout", "eta_start": 0.4334, "eta_end": 0.9391, "chord_frac": 0.25, "edge": "trailing" }
+      ],
+      "spars": [
+        { "name": "Spar_c0.20", "x_over_c": 0.20, "eta_start": 0.1264, "eta_end": 0.5600, "section": "Wing_Spar_Heavy" },
+        { "name": "Spar_c0.40", "x_over_c": 0.40, "eta_start": 0.1264, "eta_end": 1.0000, "section": "Wing_Spar_Heavy2" },
+        { "name": "Spar_c0.68", "points": [[0.1264, 0.68], [0.3668, 0.77], [0.4244, 0.75]], "section": "Wing_Spar_Heavy" },
+        { "name": "Hinge_Web",  "x_over_c": 0.75, "eta_start": 0.4244, "eta_end": 0.9482, "section": "Wing_Spar_Heavy" }
+      ],
+      "ribs": {
+        "section": "Wing_Rib_Heavy",
+        "stations": [
+          { "pos_m": 0.070 },
+          { "pos_m": 0.140 },
+          { "pos_m": 0.200 },
+          { "pos_m": 0.235 },
+          { "pos_m": 0.310, "x_over_c_end": 0.75 },
+          { "pos_m": 0.380, "x_over_c_end": 0.75 },
+          { "pos_m": 0.450, "x_over_c_end": 0.75 },
+          { "pos_m": 0.525 }
+        ]
+      }
+    },
+
+    "fuselage": {
+      "mesh": { "base_len_m": 0.030, "min_len_m": 0.004, "max_gap_m": 0.0015, "grow_ratio": 1.3 },
+      "skin": "Fuse_Skin",
+      "remove_nose_cap": false,
+      "remove_tail_cap": true,
+      "bulkheads": {
+        "section": "Bulkhead",
+        "stations": [
+          { "x_m": -0.120 },
+          { "x_m":  0.050 },
+          { "x_m":  0.200 },
+          { "x_m":  0.351 },
+          { "x_m":  0.556 },
+          { "x_m":  0.760 }
+        ]
+      },
+      "frames": {
+        "section": "Frame",
+        "stations": [
+          { "x_m": 0.843 },
+          { "x_m": 1.020 },
+          { "x_m": 1.150 },
+          { "x_m": 1.220 },
+          { "x_m": 1.290 },
+          { "x_m": 1.380 }
+        ]
+      },
+      "longerons": {
+        "section": "Longeron",
+        "angles_deg": [0, 45, 90, 135]
+      }
+    },
+
+    "vtail": {
+      "mesh": { "base_len_m": 0.015, "min_len_m": 0.003, "max_gap_m": 0.0010, "grow_ratio": 1.3 },
+      "skin": "Fin_Skin",
+      "root_trim": { "eta": 0.275 },
+      "spars": [
+        { "name": "Fin_Spar_c0.30", "x_over_c": 0.30, "eta_start": 0.275, "eta_end": 1.0, "section": "Fin_Web" },
+        { "name": "Fin_Spar_c0.60", "x_over_c": 0.60, "eta_start": 0.275, "eta_end": 1.0, "section": "Fin_Web" }
+      ],
+      "ribs": {
+        "section": "Fin_Web",
+        "stations": [
+          { "pos_m": 0.070 },
+          { "pos_m": 0.130 },
+          { "pos_m": 0.190 },
+          { "pos_m": 0.250 }
+        ]
+      }
+    },
+
+    "htail": null
+  }
+}

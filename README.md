@@ -2,16 +2,19 @@
 
 ## Files
 
-- `uav_structure.vsp3`: the detail-design geometry with the FEA structures for the wing, fin and fuselage. It also holds the materials, laminates and beam sections. Edit layups, part positions and sizes here in OpenVSP. The scripts re-mesh automatically when the file changes.
+- `inputs/model.vsp3`: OML-only OpenVSP geometry of the aircraft (no FEA structures or custom materials required).
+- `inputs/inputs.json`: configuration defining flight conditions (Mach and altitude), aircraft mass/CG/reference geometry, limit load factors, body-to-geom mapping (fuselage, wing, htail, vtail, etc.), materials and allowables, shell/laminate/beam/rib/spar cross-sections, and internal structure layout. See `inputs/input_guide.md` for full documentation.
+- `build_structure.py`: reads `inputs/model.vsp3` and `inputs/inputs.json`, builds all OpenVSP FEA materials, properties, structures, spars, ribs, bulkheads, frames, longerons, root trims, and cutouts, and writes `work/model_structure.vsp3`.
 - `structure_model.py`: shared module. It meshes every FEA structure in the vsp3 with OpenVSP, using high-order S6 shells and B32R beams. Meshes are cached in `work/mesh/`. It also merges the meshes and works out element areas, masses and lumped nodal masses.
 - `mass_properties.py`: structural mass, CG and inertia, with breakdowns by structure, part type, part, material and layup. Writes `results/mass_properties.txt`.
-- `structural_run.py`: VSPAERO loads at the limit load factors and CalculiX FEA, for each Mach/altitude in `input.csv` (columns `Mach`, `Altitude [m]`).
+- `structural_run.py`: VSPAERO loads at the limit load factors and CalculiX FEA for each Mach/altitude flight condition.
 
 Python 3.13 is required, because OpenVSP 3.57.1 does not load under 3.14. Run from this folder:
 
 ```text
-py -3.13 mass_properties.py [vsp3] [--mtow 20]
-py -3.13 structural_run.py [--cases all|M1.2|M1.2_n+6_h11,...]
+py -3.13 build_structure.py [--inputs inputs/inputs.json] [--model inputs/model.vsp3] [--out work/model_structure.vsp3]
+py -3.13 mass_properties.py [work/model_structure.vsp3] [--mtow 20]
+py -3.13 structural_run.py [--vsp3 work/model_structure.vsp3] [--cases all|M1.2|M1.2_n+6_h11,...]
                            [--fos 1.5] [--mtow 20] [--cg-x 0.755] [--jobs 3] [--threads 4]
                            [--plots critical|all|none] [--aero-only] [--rerun-aero] [--rerun-fea] [--remesh]
 ```

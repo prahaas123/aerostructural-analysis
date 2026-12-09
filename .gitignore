@@ -1,2 +1,4 @@
 work/
+results/
+.vscode/
 *pycache*
