@@ -985,6 +985,14 @@ def write_vtu(fe, case, r, path):
     open(path.replace(".vtu", "_groups.txt"), "w").write("\n".join(f"{i} {n}" for i, n in enumerate(names)) + "\n")
 
 
+def fi_cmap():
+    base = plt.get_cmap("turbo")(np.linspace(0.0, 0.88, 256))
+    cm = matplotlib.colors.ListedColormap(base, name="fi_turbo")
+    cm.set_bad("0.6")
+    cm.set_over("#d60000")
+    return cm
+
+
 def draw_shells(ax, fe, values, view, cmap, vmin, vmax, deform=None):
     m = fe.m
     xyz = m.xyz if deform is None else m.xyz + deform
@@ -993,7 +1001,7 @@ def draw_shells(ax, fe, values, view, cmap, vmin, vmax, deform=None):
     d1, d2 = pts[:, 1] - pts[:, 0], pts[:, 2] - pts[:, 0]
     proj = 0.5 * np.abs(d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0])
     edge = proj < 0.2 * m.shell_area[shells]
-    cm = plt.get_cmap(cmap).copy()
+    cm = cmap.copy() if isinstance(cmap, matplotlib.colors.Colormap) else plt.get_cmap(cmap).copy()
     cm.set_bad("0.6")
     v = values[shells]
     o = np.argsort(np.nan_to_num(v[~edge], nan=-np.inf))
@@ -1017,20 +1025,23 @@ def draw_shells(ax, fe, values, view, cmap, vmin, vmax, deform=None):
 def case_plots(fe, case, res, r, out, umax):
     m = fe.m
     os.makedirs(out, exist_ok=True)
-    vmax = max(1.0, float(res["max_FI"]))
+    cm = fi_cmap()
+    fi_plot = np.where(fe.good, np.where(r["fi"] >= 1.0, np.maximum(r["fi"], 1.001), r["fi"]), np.nan)
+    fib_plot = np.where(r["fib"] >= 1.0, np.maximum(r["fib"], 1.001), r["fib"]) if len(m.beam_conn) else r["fib"]
     fig, axs = plt.subplots(2, 1, figsize=(12, 10), gridspec_kw=dict(height_ratios=[2.2, 1]))
     for ax, view, lab in ((axs[0], (0, 1), "y [m]"), (axs[1], (0, 2), "z [m]")):
-        pc = draw_shells(ax, fe, np.where(fe.good, r["fi"], np.nan), view, "turbo", 0, vmax)
+        pc = draw_shells(ax, fe, fi_plot, view, cm, 0.0, 1.0)
         if len(m.beam_conn):
-            order = np.argsort(r["fib"])
+            order = np.argsort(fib_plot)
             seg = m.xyz[m.beam_conn[order][:, [0, 2]]][:, :, list(view)]
-            lc = LineCollection(seg, array=r["fib"][order], cmap="turbo", linewidths=1.5)
-            lc.set_clim(0, vmax)
+            lc = LineCollection(seg, array=fib_plot[order], cmap=cm, linewidths=1.5)
+            lc.set_clim(0.0, 1.0)
             ax.add_collection(lc)
         ax.set_ylabel(lab)
         ax.grid(alpha=0.2)
     axs[1].set_xlabel("x [m]")
-    fig.colorbar(pc, ax=axs, label="failure index (max over layers, ultimate load; grey = element too small to assess)", shrink=0.8)
+    fig.colorbar(pc, ax=axs, extend="max",
+                 label="failure index (ultimate load; red >= 1.0 = failure, grey = element too small to assess)", shrink=0.8)
     tip_txt = f", wing tip dz {res['wing_tip_dz_mm']:.1f} mm" if "wing_tip_dz_mm" in res else ""
     axs[0].set_title(f"{case['name']}: max FI {res['max_FI']:.3f} ({res['max_FI_group']}), n_ult {res['n_ult']:.2f}{tip_txt}")
     fig.savefig(os.path.join(out, "failure_index.png"), dpi=130, bbox_inches="tight")
@@ -1064,9 +1075,21 @@ def summary_plots(rows, out):
     x = np.arange(len(rows))
     groups = [k for k in rows[0] if k.startswith("FI ")]
     fig, ax = plt.subplots(figsize=(max(12, 0.3 * len(rows)), 6))
+    ymax = 1.05
+    fail_x, fail_y = [], []
     for g in groups:
-        ax.plot(x, [r.get(g, 0) for r in rows], marker="o", ms=3, label=g[3:])
-    ax.axhline(1.0, color="k", lw=1, ls="--")
+        ys = [r.get(g, 0) for r in rows]
+        ymax = max(ymax, max(ys) * 1.08)
+        ax.plot(x, ys, marker="o", ms=3, label=g[3:])
+        for xi, yi in zip(x, ys):
+            if yi >= 1.0:
+                fail_x.append(xi)
+                fail_y.append(yi)
+    ax.axhspan(1.0, ymax, color="#d60000", alpha=0.08, zorder=0)
+    ax.axhline(1.0, color="#d60000", lw=1.2, ls="--", label="failure (FI = 1.0)")
+    if fail_x:
+        ax.scatter(fail_x, fail_y, color="#d60000", s=28, zorder=5)
+    ax.set_ylim(0.0, ymax)
     ax.set_xticks(x, names, rotation=90, fontsize=7)
     ax.set_ylabel("max failure index (ultimate load)")
     ax.legend(fontsize=7, ncol=3)
@@ -1100,17 +1123,21 @@ def vn_plot(rows, low_fz, weight, rcfg, conds, out):
     eas = np.array([math.sqrt(2 * r["q_Pa"] / rho0) for r in rows])
     n = np.array([r["n_limit"] for r in rows])
     fi = np.array([r["max_FI"] for r in rows])
+    fi_c = np.where(fi >= 1.0, np.maximum(fi, 1.001), fi)
     capped = np.array([r["alpha_capped"] for r in rows], bool)
-    vmax_fi = max(1.0, float(fi.max()))
-    cmap = plt.get_cmap("Blues")
-    kw = dict(cmap=cmap, vmin=-0.25 * vmax_fi, vmax=vmax_fi, s=70, edgecolors="white", linewidths=1.5, zorder=3)
-    sc = ax.scatter(eas[~capped], n[~capped], c=fi[~capped], marker="o", label="analysed case", **kw)
+    cmap = plt.get_cmap("Blues").copy()
+    cmap.set_over("#d60000")
+    kw = dict(cmap=cmap, vmin=-0.25, vmax=1.0, s=70, edgecolors="white", linewidths=1.5, zorder=3)
+    sc = ax.scatter(eas[~capped], n[~capped], c=fi_c[~capped], marker="o", **kw)
+    ax.scatter([], [], c=[cmap(0.65)], marker="o", s=70, edgecolors="white", linewidths=1.5, label="analysed case")
     if capped.any():
-        ax.scatter(eas[capped], n[capped], c=fi[capped], marker="s", label="alpha-capped case (stall-limited)", **kw)
+        ax.scatter(eas[capped], n[capped], c=fi_c[capped], marker="s", **kw)
+        ax.scatter([], [], c=[cmap(0.65)], marker="s", s=70, edgecolors="white", linewidths=1.5,
+                   label="alpha-capped case (stall-limited)")
     over = fi >= 1.0
     if over.any():
-        ax.scatter(eas[over], n[over], s=170, facecolors="none", edgecolors="0.1", linewidths=1.5, zorder=4,
-                   label="max FI >= 1")
+        ax.scatter(eas[over], n[over], s=170, facecolors="none", edgecolors="#d60000", linewidths=1.5, zorder=4,
+                   label="max FI >= 1 (failure)")
     for side in (n >= 0, n < 0):
         prev, level = -1e9, 0
         for i in np.where(side)[0][np.argsort(eas[side])]:
@@ -1119,10 +1146,11 @@ def vn_plot(rows, low_fz, weight, rcfg, conds, out):
             sgn = 1 if n[i] >= 0 else -1
             ax.annotate(f"M{rows[i]['mach']:g}\nFI {fi[i]:.2f}", (eas[i], n[i]), xytext=(0, sgn * (10 + 24 * level)),
                         textcoords="offset points", ha="center", va="bottom" if sgn > 0 else "top", fontsize=7,
-                        color="0.2", arrowprops=dict(arrowstyle="-", color="0.65", lw=0.6) if level else None)
-    cb = fig.colorbar(sc, ax=ax, pad=0.02)
-    cb.set_label("max failure index at ultimate load")
-    cb.ax.set_ylim(0, vmax_fi)
+                        color="#b00000" if fi[i] >= 1.0 else "0.2",
+                        arrowprops=dict(arrowstyle="-", color="0.65", lw=0.6) if level else None)
+    cb = fig.colorbar(sc, ax=ax, pad=0.02, extend="max")
+    cb.set_label("max failure index at ultimate load (red >= 1.0 = failure)")
+    cb.ax.set_ylim(0, 1.0)
     ax.set_xlim(0, vmax * 1.04)
     ax.set_ylim(min(n_neg, n.min()) - 2.6, max(n_pos, n.max()) + 2.6)
     ax.set_xlabel("equivalent airspeed [m/s]")
