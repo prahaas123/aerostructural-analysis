@@ -2,6 +2,7 @@ import argparse
 import collections
 import os
 import numpy as np
+import build_structure as bs
 import structure_model as sm
 
 def inertia(m, x, cg):
@@ -18,6 +19,21 @@ def table(rows, headers):
     left = {0, len(headers) - 1} if headers[-1] == "definition" else {0}
     line = lambda r: "  ".join(str(c).ljust(w[i]) if i in left else str(c).rjust(w[i]) for i, c in enumerate(r))
     return "\n".join([line(headers), line(["-" * k for k in w])] + [line(r) for r in rows])
+
+def format_beam_def(p):
+    sec, d = p["section"], p["dims"]
+    if sec == "RECT":
+        dims = f"{1e3 * d[0]:.1f} x {1e3 * d[1]:.1f} mm"
+    elif sec == "CIRC":
+        dims = f"r={1e3 * d[0]:.1f} mm"
+    elif sec == "PIPE":
+        dims = f"r_out={1e3 * d[0]:.1f}, t={1e3 * (d[0] - d[1]):.1f} mm"
+    elif sec == "BOX":
+        dims = f"{1e3 * d[0]:.1f} x {1e3 * d[1]:.1f} (tw={1e3 * d[2]:.1f}, tf={1e3 * d[3]:.1f}) mm"
+    else:
+        dims = f"A={1e6 * p['area']:.2f} mm2"
+    return f"{p['material']} {sec} {dims}"
+
 
 def report(model, mtow=None):
     m = np.r_[model.shell_mass, model.beam_mass]
@@ -91,18 +107,25 @@ def report(model, mtow=None):
             rows.append([name, f"{model.areal_mass(name):.3f} kg/m2", lay])
         else:
             rows.append([name, f"{model.beam_area(name) * model.materials[p['material']]['rho']:.4f} kg/m",
-                         f"{p['material']} {p['section']} " + " x ".join(f"{1e3 * d:.1f}" for d in p["dims"][:2]) + " mm"])
+                         format_beam_def(p)])
     out += [table(rows, ["property", "mass", "definition"]), ""]
     return "\n".join(out)
 
 def main():
-    ap = argparse.ArgumentParser(description="Mass breakdown of the OpenVSP FEA structures in a vsp3 file")
-    ap.add_argument("vsp3", nargs="?", default=sm.DEFAULT_VSP3)
-    ap.add_argument("--mtow", type=float, default=20.0)
+    ap = argparse.ArgumentParser(description="Mass breakdown of the OpenVSP FEA structures built from inputs/inputs.json")
+    ap.add_argument("vsp3", nargs="?", default=None, help="Optional structural vsp3 (otherwise auto-built from --inputs)")
+    ap.add_argument("--inputs", default=sm.DEFAULT_INPUTS, help="Path to inputs JSON (default: inputs/inputs.json)")
+    ap.add_argument("--mtow", type=float, default=None, help="Override aircraft.mtow_kg from inputs.json")
     ap.add_argument("--out", default=os.path.join(sm.RESULTS, "mass_properties.txt"))
+    ap.add_argument("--rebuild", action="store_true", help="Force rebuild of structural vsp3 before meshing")
     ap.add_argument("--remesh", action="store_true")
     a = ap.parse_args()
-    text = report(sm.Model(a.vsp3, a.remesh), a.mtow)
+    mtow = a.mtow
+    if mtow is None and os.path.isfile(a.inputs):
+        cfg = bs.load_inputs(a.inputs)
+        mtow = cfg.get("aircraft", {}).get("mtow_kg")
+    model = sm.Model(a.vsp3, force_mesh=a.remesh, inputs_path=a.inputs, force_build=a.rebuild)
+    text = report(model, mtow)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     open(a.out, "w").write(text + "\n")
     print(text)

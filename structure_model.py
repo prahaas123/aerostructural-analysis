@@ -7,10 +7,12 @@ import numpy as np
 
 OPENVSP_PYTHON = os.environ.get("OPENVSP_PYTHON", r"C:\Program Files\OpenVSP-3.57.1\python")
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_VSP3 = os.path.join(HERE, "uav_structure.vsp3")
+DEFAULT_INPUTS = os.path.join(HERE, "inputs", "inputs.json")
 WORK = os.path.join(HERE, "work")
+DEFAULT_VSP3 = os.path.join(WORK, "model_structure.vsp3")
 RESULTS = os.path.join(HERE, "results")
-MESH_VERSION = 1
+BUILD_VERSION = 1
+MESH_VERSION = 2
 
 _vsp = None
 
@@ -88,7 +90,29 @@ def file_md5(path):
             h.update(chunk)
     return h.hexdigest()
 
-def mesh(vsp3=DEFAULT_VSP3, force=False):
+def ensure_built(inputs_path=DEFAULT_INPUTS, out_path=DEFAULT_VSP3, force=False, model_override=None):
+    import build_structure as bs
+    cfg = bs.load_inputs(inputs_path)
+    model_path = os.path.abspath(model_override) if model_override else cfg["_model_path"]
+    if not os.path.isfile(model_path):
+        raise SystemExit(f"OML model file not found: {model_path}")
+    out_path = os.path.abspath(out_path)
+    manifest = os.path.join(os.path.dirname(out_path), "build_manifest.json")
+    key = f"{file_md5(inputs_path)}-{file_md5(model_path)}-{BUILD_VERSION}"
+    if not force and os.path.isfile(out_path) and os.path.isfile(manifest):
+        m = json.load(open(manifest))
+        if m.get("key") == key and os.path.abspath(m.get("out", "")) == out_path:
+            return out_path
+    bs.build(inputs_path, out_path, model_override=model_override)
+    os.makedirs(os.path.dirname(manifest), exist_ok=True)
+    json.dump(dict(key=key, inputs=os.path.abspath(inputs_path), model=model_path, out=out_path),
+              open(manifest, "w"), indent=1)
+    return out_path
+
+
+def mesh(vsp3=None, force=False, inputs_path=DEFAULT_INPUTS, force_build=False):
+    if vsp3 is None:
+        vsp3 = ensure_built(inputs_path, DEFAULT_VSP3, force=force_build)
     d = os.path.join(WORK, "mesh")
     manifest = os.path.join(d, "manifest.json")
     key = f"{file_md5(vsp3)}-{MESH_VERSION}"
@@ -148,8 +172,8 @@ def parse_inp(path):
     return nodes, blocks
 
 class Model:
-    def __init__(self, vsp3=DEFAULT_VSP3, force_mesh=False):
-        self.defs = mesh(vsp3, force_mesh)
+    def __init__(self, vsp3=None, force_mesh=False, inputs_path=DEFAULT_INPUTS, force_build=False):
+        self.defs = mesh(vsp3, force_mesh, inputs_path=inputs_path, force_build=force_build)
         self.materials = self.defs["materials"]
         self.properties = self.defs["properties"]
         xyz, shells, beams = [], [], []
@@ -215,9 +239,9 @@ class Model:
         if p["section"] == "CIRC":
             return np.pi * d[0] ** 2
         if p["section"] == "PIPE":
-            return np.pi * (d[0] ** 2 - (d[0] - d[1]) ** 2)
+            return np.pi * (d[0] ** 2 - d[1] ** 2)
         if p["section"] == "BOX":
-            return d[0] * d[1] - (d[0] - d[4] - d[5]) * (d[1] - d[2] - d[3])
+            return d[0] * d[1] - (d[0] - 2.0 * d[3]) * (d[1] - 2.0 * d[2])
         return p["area"]
 
     def nodal_mass(self):
