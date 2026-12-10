@@ -63,7 +63,16 @@ class FEModel:
         for s in self.struct_body:
             nodes = model.nodes_of(s, part_prefix="Skin")
             self.skin[s] = nodes[self.used[nodes]]
-        self._skin_trees = {s: cKDTree(model.xyz[n, :2]) for s, n in self.skin.items() if len(n)}
+        self._tree_cols = {}
+        self._skin_trees = {}
+        for s, b in self.struct_body.items():
+            n = self.skin[s]
+            if not len(n):
+                continue
+            btype = bodies[b]["type"]
+            cols = (0, 2) if btype == "vtail" else ((0, 1) if btype in bs.LIFTING_TYPES else (0, 1, 2))
+            self._tree_cols[s] = cols
+            self._skin_trees[s] = cKDTree(model.xyz[n][:, cols])
         self._ties()
         self._masses(cg_x)
         self._supports()
@@ -126,7 +135,7 @@ class FEModel:
 
     def _ties(self):
         m = self.m
-        self.ties, self.y_side, gaps, parent_trees = [], {}, [], {}
+        self.ties, self.y_side, self.z_side, gaps, parent_trees = [], {}, {}, [], {}
         for b, info in self.bodies.items():
             cs = self.body_struct[b]
             if info["type"] in ("wing", "htail", "canard"):
@@ -146,7 +155,12 @@ class FEModel:
             if btype == "vtail":
                 p_zmid = float(m.xyz[pskin, 2].mean())
                 z_lo, z_hi = float(m.xyz[cskin, 2].min()), float(m.xyz[cskin, 2].max())
-                cand = cnodes[m.xyz[cnodes, 2] <= z_lo + TIE_BAND] if abs(z_lo - p_zmid) <= abs(z_hi - p_zmid) else cnodes[m.xyz[cnodes, 2] >= z_hi - TIE_BAND]
+                if abs(z_lo - p_zmid) <= abs(z_hi - p_zmid):
+                    self.z_side[b] = (z_lo, 1.0)
+                    cand = cnodes[m.xyz[cnodes, 2] <= z_lo + TIE_BAND]
+                else:
+                    self.z_side[b] = (z_hi, -1.0)
+                    cand = cnodes[m.xyz[cnodes, 2] >= z_hi - TIE_BAND]
             elif btype in bs.LIFTING_TYPES:
                 y_root = self.y_side[b]
                 if y_root < 1e-3:
@@ -241,7 +255,7 @@ class FEModel:
         self.supports = [(int(a[np.argmin(m.xyz[a, 2])]), (1, 2, 3)), (int(b[np.argmin(m.xyz[b, 2])]), (2, 3)),
                          (int(a[np.argmax(m.xyz[a, 1])]), (3,))]
 
-    def map_aero(self, aero_f, centroids):
+    def map_aero(self, aero_f, centroids, geoms=None):
         F = np.zeros((len(self.m.xyz), 3))
         fs = self.body_struct[self.fuse_body] if self.fuse_body else None
 
@@ -249,8 +263,9 @@ class FEModel:
             if not sel.any():
                 return
             nodes = self.skin[sname]
+            cols = self._tree_cols[sname]
             k_n = min(MAP_NEIGHBOURS, len(nodes))
-            d, k = self._skin_trees[sname].query(centroids[sel, :2], k=k_n)
+            d, k = self._skin_trees[sname].query(centroids[sel][:, cols], k=k_n)
             if k_n == 1:
                 d, k = d[:, None], k[:, None]
             w = 1.0 / np.maximum(d, 1e-4)
@@ -260,8 +275,11 @@ class FEModel:
 
         if len(self.aero_bodies) == 1:
             owner = np.zeros(len(centroids), dtype=int)
+        elif geoms is not None:
+            g2i = {self.bodies[b]["geom"]: i for i, b in enumerate(self.aero_bodies)}
+            owner = np.array([g2i.get(str(g), -1) for g in geoms], dtype=int)
         else:
-            dists = [self._skin_trees[self.body_struct[b]].query(centroids[:, :2], k=1)[0] for b in self.aero_bodies]
+            dists = [cKDTree(self.m.xyz[self.skin[self.body_struct[b]]]).query(centroids, k=1)[0] for b in self.aero_bodies]
             owner = np.argmin(np.vstack(dists), axis=0)
 
         for idx, b in enumerate(self.aero_bodies):
@@ -269,11 +287,19 @@ class FEModel:
             if not sel.any():
                 continue
             bs_name = self.body_struct[b]
+            parent = self.bodies[b].get("attach_to")
+            ps = self.body_struct[parent] if parent else fs
             ys = self.y_side.get(b, 0.0)
-            if fs is not None and ys > 1e-4:
+            zs = self.z_side.get(b)
+            if ps is not None and ys > 1e-4:
                 out = sel & (np.abs(centroids[:, 1]) >= ys)
                 spread(out, bs_name)
-                spread(sel & ~out, fs)
+                spread(sel & ~out, ps)
+            elif ps is not None and zs is not None:
+                z_root, sgn = zs
+                out = sel & (sgn * (centroids[:, 2] - z_root) >= 0.0)
+                spread(out, bs_name)
+                spread(sel & ~out, ps)
             else:
                 spread(sel, bs_name)
         return F

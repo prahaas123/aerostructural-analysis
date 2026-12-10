@@ -51,7 +51,7 @@
   "bodies": {
     "fuselage": { "geom": "Fuselage", "type": "fuselage", "aero": false, "attach_to": null },
     "wing":     { "geom": "Wing",     "type": "wing",     "aero": true,  "attach_to": "fuselage" },
-    "vtail":    { "geom": "VTail",    "type": "vtail",    "aero": false, "attach_to": "fuselage" },
+    "vtail":    { "geom": "VTail",    "type": "vtail",    "aero": true,  "attach_to": "fuselage" },
     "htail":    null
   },
 

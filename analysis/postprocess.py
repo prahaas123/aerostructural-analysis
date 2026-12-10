@@ -36,8 +36,10 @@ def evaluate(fe, case, groups, r, meta):
                q_Pa=round(case["q"], 1), vspaero_mach=case["vspaero_mach"], alpha=case["alpha"],
                delta_deg=case["delta_deg"], alpha_capped=case["capped"], n_target=case["n_target"],
                n_limit=round(case["n_limit"], 3), vspaero_Fz_N=round(meta["fz"], 2),
-               fos=meta["fos"], applied_aero_Fz_N=round(float(Fa[:, 2].sum()), 2), n_ult=round(meta["n_z"], 3),
-               p_dot_rad_s2=round(acc[0] / meta["fos"], 2), q_dot_rad_s2=round(acc[1] / meta["fos"], 2))
+               fos=meta["fos"], applied_aero_Fy_N=round(float(Fa[:, 1].sum()), 2),
+               applied_aero_Fz_N=round(float(Fa[:, 2].sum()), 2), n_ult=round(meta["n_z"], 3),
+               p_dot_rad_s2=round(acc[0] / meta["fos"], 2), q_dot_rad_s2=round(acc[1] / meta["fos"], 2),
+               r_dot_rad_s2=round(acc[2] / meta["fos"], 2))
 
     for b in fe.lifting_bodies:
         bn = fe.skin[fe.body_struct[b]]
@@ -312,8 +314,9 @@ def write_summary(rows, fe, rcfg, out):
                if len(fe.tie_gap) else "0 nodes")
     tip_cols = [k for k in keys if k.endswith(("_tip_dz_mm", "_tip_R_dz_mm", "_tip_L_dz_mm", "_tip_mm"))]
     hdr = ["case", "maneuver", "vspaero_mach", "alpha", "delta_deg", "alpha_capped", "n_limit", "vspaero_Fz_N",
-           "applied_aero_Fz_N", "n_ult", "p_dot_rad_s2", "q_dot_rad_s2", *tip_cols, "max_U_mm", "max_FI",
-           "max_FI_group", "max_FI_face", "max_FI_core", "max_FI_beam", "max_FI_raw", "reaction_max_N"]
+           "applied_aero_Fy_N", "applied_aero_Fz_N", "n_ult", "p_dot_rad_s2", "q_dot_rad_s2", "r_dot_rad_s2",
+           *tip_cols, "max_U_mm", "max_FI", "max_FI_group", "max_FI_face", "max_FI_core", "max_FI_beam",
+           "max_FI_raw", "reaction_max_N"]
     L = [f"Structural cases: {len(rows)}, limit load factors {lf_str}, FoS {rcfg['fos']}, MTOW {rcfg['mtow']} kg, "
          f"CG x {rcfg['cg_x']} m",
          f"Aero geoms: {', '.join(rcfg['aero_geoms'])} (S_ref {rcfg['s_ref']:.4g} m2, c_ref {rcfg['c_ref']:.4g} m, "

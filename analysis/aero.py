@@ -12,7 +12,7 @@ MACH_NUDGES = (0.0, 0.03, -0.03, 0.06, -0.06, 0.1, -0.1)
 MAX_VALID_DCP = 20.0
 REF_CTRL_DEG = 5.0
 MAX_AERO_TESS_W = 45
-AERO_VERSION = 3
+AERO_VERSION = 4
 
 
 def set_inputs(analysis, **vals):
@@ -40,7 +40,21 @@ def read_fem2d(path):
     D = np.array([l.split()[1] for l in L[j0:j0 + nt]], float)
     keep = T[:, 3] != 0
     tri = T[keep, :3].astype(int) - 1
-    return dict(centroid=X[tri].mean(axis=1), area=T[keep, 5], normal=T[keep, 6:9], dcp=D[keep])
+    return dict(centroid=X[tri].mean(axis=1), area=T[keep, 5], normal=T[keep, 6:9], dcp=D[keep],
+                surf_id=T[keep, 4].astype(int))
+
+
+def read_vkey(path, v):
+    out = {}
+    with open(path) as f:
+        lines = f.read().splitlines()
+    i0 = next(i for i, l in enumerate(lines) if l.startswith("# part#,")) + 1
+    for l in lines[i0:]:
+        if not l.strip():
+            break
+        cols = l.split(",")
+        out[int(cols[0])] = v.GetGeomName(cols[4].strip())
+    return out
 
 
 class Aero:
@@ -57,6 +71,7 @@ class Aero:
         self.v = None
         self.cs_groups = {}
         self.geom_files = None
+        self.part_geom = {}
         self.done = set()
         self.mach_used = {}
         self.superpose = {}
@@ -132,14 +147,16 @@ class Aero:
             else:
                 sm.set_parms(cid, ActiveFlag=1, DeflectionAngle=0.0)
 
-    def _save_point(self, d, name, c, mach_used, centroid, f, dcp, t0, tag="", **extra):
-        np.savez(os.path.join(d, "aero.npz"), centroid=centroid, f=f, dcp=dcp)
+    def _save_point(self, d, name, c, mach_used, centroid, f, dcp, geom, t0, tag="", **extra):
+        np.savez(os.path.join(d, "aero.npz"), centroid=centroid, f=f, dcp=dcp, geom=geom)
         m0 = np.cross(centroid, f).sum(axis=0)
         res = dict(
             vsp_key=self.vsp_key, mach_used=mach_used,
+            fy_unit_q=float(f[:, 1].sum()),
             fz_unit_q=float(f[:, 2].sum()),
             mx0_unit_q=float(m0[0]),
             my0_unit_q=float(m0[1]),
+            mz0_unit_q=float(m0[2]),
             max_dcp=round(float(np.max(np.abs(dcp))), 3),
             seconds=round(time.time() - t0, 1),
             **extra,
@@ -156,7 +173,7 @@ class Aero:
         p0 = self.point(c, alpha, None)
         pr = self.point(c, alpha, (ctrl[0], ctrl[1], d_ref))
         with np.load(os.path.join(p0["dir"], "aero.npz")) as a0:
-            c0, f0, dcp0 = a0["centroid"], a0["f"], a0["dcp"]
+            c0, f0, dcp0, g0 = a0["centroid"], a0["f"], a0["dcp"], a0["geom"]
         with np.load(os.path.join(pr["dir"], "aero.npz")) as ar:
             fr, dcpr = ar["f"], ar["dcp"]
         if len(f0) != len(fr):
@@ -164,7 +181,7 @@ class Aero:
         scale = ctrl[2] / d_ref
         sm.reset_dir(d)
         return self._save_point(
-            d, name, c, pr["mach_used"], c0, f0 + scale * (fr - f0), dcp0 + scale * (dcpr - dcp0),
+            d, name, c, pr["mach_used"], c0, f0 + scale * (fr - f0), dcp0 + scale * (dcpr - dcp0), g0,
             t0, tag=f" (superposed from {d_ref:+g} deg)", superposed_from_deg=d_ref,
         )
 
@@ -179,7 +196,7 @@ class Aero:
         a0, a1 = self.alpha_start
         p0 = self.point(c, a0, None)
         with np.load(os.path.join(p0["dir"], "aero.npz")) as a_npz:
-            c0, f0, dcp0 = a_npz["centroid"], a_npz["f"], a_npz["dcp"]
+            c0, f0, dcp0, g0 = a_npz["centroid"], a_npz["f"], a_npz["dcp"], a_npz["geom"]
         f, dcp = f0.copy(), dcp0.copy()
         mach_used = p0["mach_used"]
         if abs(alpha - a0) >= 1e-6:
@@ -203,7 +220,7 @@ class Aero:
             mach_used = pd["mach_used"]
         sm.reset_dir(d)
         return self._save_point(
-            d, name, c, mach_used, c0, f, dcp, t0,
+            d, name, c, mach_used, c0, f, dcp, g0, t0,
             tag=" (supersonic linear)", superposed_from_deg=REF_CTRL_DEG if ctrl is not None else 0.0,
         )
 
@@ -226,6 +243,7 @@ class Aero:
             for fn in os.listdir(d):
                 with open(os.path.join(d, fn), "rb") as f:
                     self.geom_files[fn] = f.read()
+            self.part_geom = read_vkey(os.path.join(d, "aero.vkey"), v)
         else:
             for fn, blob in self.geom_files.items():
                 with open(os.path.join(d, fn), "wb") as f:
@@ -265,4 +283,5 @@ class Aero:
                 return self._superpose(c, alpha, ctrl, d_ref, name, d)
             raise SystemExit(f"VSPAERO failed for {name} at every Mach nudge")
         f = -(aero["dcp"] * aero["area"])[:, None] * aero["normal"]
-        return self._save_point(d, name, c, mach, aero["centroid"], f, aero["dcp"], t0)
+        geom = np.array([self.part_geom[int(s)] for s in aero["surf_id"]], dtype=str)
+        return self._save_point(d, name, c, mach, aero["centroid"], f, aero["dcp"], geom, t0)

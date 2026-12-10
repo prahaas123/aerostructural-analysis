@@ -12,7 +12,7 @@ import structure_model as sm
 
 CCX = os.environ.get("CCX", r"C:\Users\kprah\calculix\Library\bin\ccx.exe")
 CCX_PATH = [os.path.join(os.path.dirname(os.path.dirname(CCX)), "mingw-w64", "bin"), os.path.dirname(CCX)]
-FE_VERSION = 4
+FE_VERSION = 5
 
 
 def _material_cards(name, d, iso):
@@ -298,7 +298,7 @@ def run_case(fe, case, aero, rcfg, threads, rerun, key):
     sm.reset_dir(d)
     f = aero["f"] * q
     fz = float(f[:, 2].sum())
-    Fa = fe.map_aero(f * fos, aero["centroid"])
+    Fa = fe.map_aero(f * fos, aero["centroid"], aero["geom"] if "geom" in aero else None)
     Fi, n_z, alpha_acc = fe.inertia(Fa)
     F = Fa + Fi
     write_case(os.path.join(d, "case.inp"), F, len(m.beam_conn) > 0)
