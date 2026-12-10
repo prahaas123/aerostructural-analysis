@@ -201,7 +201,7 @@
       ],
       "spars": [
         { "name": "Spar_c0.20", "x_over_c": 0.20, "eta_start": 0.1264, "eta_end": 0.5600, "section": "Wing_Spar_Heavy" },
-        { "name": "Spar_c0.40", "x_over_c": 0.40, "eta_start": 0.1264, "eta_end": 1.0000, "section": "Wing_Spar_Heavy2" },
+        { "name": "Spar_c0.40", "x_over_c": 0.40, "eta_start": 0.1264, "eta_end": 0.9500, "section": "Wing_Spar_Heavy2" },
         { "name": "Spar_c0.68", "points": [[0.1264, 0.68], [0.3668, 0.77], [0.4244, 0.75]], "section": "Wing_Spar_Heavy" },
         { "name": "Hinge_Web",  "x_over_c": 0.75, "eta_start": 0.4244, "eta_end": 0.9482, "section": "Wing_Spar_Heavy" }
       ],
