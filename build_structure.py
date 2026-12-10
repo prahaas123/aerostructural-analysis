@@ -61,7 +61,7 @@ def ensure_built(inputs_path=sm.DEFAULT_INPUTS, out_path=sm.DEFAULT_VSP3, force=
     key = f"{sm.file_md5(inputs_path)}-{sm.file_md5(model_path)}-{BUILD_VERSION}"
     if not force and os.path.isfile(out_path) and os.path.isfile(manifest):
         m = sm.read_json(manifest)
-        if m.get("key") == key and os.path.abspath(m.get("out", "")) == out_path:
+        if m.get("key") == key and os.path.normcase(os.path.abspath(m.get("out", ""))) == os.path.normcase(out_path):
             return out_path
     build(inputs_path, out_path, cfg=cfg)
     sm.write_json(manifest, dict(key=key, inputs=os.path.abspath(inputs_path), model=model_path, out=out_path))
