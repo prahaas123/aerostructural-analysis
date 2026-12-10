@@ -1,8 +1,10 @@
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import hashlib
 import json
+import multiprocessing as mp
 import os
+import tempfile
 
 import numpy as np
 
@@ -21,6 +23,29 @@ def load_fe(vsp3, rcfg, remesh):
     return model, FEModel(model, rcfg["bodies"], rcfg["mtow"], rcfg["cg_x"])
 
 
+def _init_aero_worker(lock):
+    with lock:
+        sm.vsp()
+
+
+def _trim_group(vsp3, rcfg, threads, rerun, iyy, group):
+    orig_cwd = os.getcwd()
+    with tempfile.TemporaryDirectory(prefix="vspaero_worker_") as tmp:
+        os.chdir(tmp)
+        try:
+            aero = Aero(vsp3, rcfg, threads, rerun)
+            for c in group:
+                p = maneuvers.trim(aero, c, iyy=iyy)
+                c.update(alpha=p["alpha"], delta_deg=p["delta_deg"], ctrl_key=p["ctrl_key"], capped=p["capped"],
+                         vspaero_mach=p["mach_used"], aero_dir=p["dir"], n_limit=p["fz_unit_q"] * c["q"] / aero.weight)
+                d_str = f", delta {c['delta_deg']:+g} deg" if c["maneuver"] != "balance" else ""
+                print(f"trim {c['name']}: alpha {c['alpha']:g} deg{d_str}, n_limit {c['n_limit']:+.3f}"
+                      + (" (capped)" if c["capped"] else ""), flush=True)
+            return group
+        finally:
+            os.chdir(orig_cwd)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Build structure + VSPAERO loads + CalculiX FEA from inputs/inputs.json")
     ap.add_argument("--inputs", default=sm.DEFAULT_INPUTS, help="Path to inputs JSON (default: inputs/inputs.json)")
@@ -31,6 +56,8 @@ def main():
     ap.add_argument("--cg-x", type=float, default=None, help="Override aircraft.cg_x_m from inputs.json")
     ap.add_argument("--jobs", type=int, default=3, help="CalculiX runs in parallel")
     ap.add_argument("--threads", type=int, default=max(1, (os.cpu_count() or 3) // 3), help="threads per CalculiX run")
+    ap.add_argument("--aero-threads", type=int, default=2, help="threads per VSPAERO run")
+    ap.add_argument("--aero-jobs", type=int, default=None, help="VSPAERO workers in parallel (default: cpu_count // aero-threads)")
     ap.add_argument("--plots", choices=("critical", "all", "none"), default="critical")
     ap.add_argument("--rebuild", action="store_true", help="Force rebuild of structural vsp3")
     ap.add_argument("--rerun-aero", action="store_true")
@@ -40,7 +67,7 @@ def main():
     args = ap.parse_args()
 
     cfg = bs.load_inputs(args.inputs)
-    vsp3 = args.vsp3 if args.vsp3 is not None else bs.ensure_built(args.inputs, sm.DEFAULT_VSP3, force=args.rebuild, cfg=cfg)
+    vsp3 = os.path.abspath(args.vsp3) if args.vsp3 is not None else bs.ensure_built(args.inputs, sm.DEFAULT_VSP3, force=args.rebuild, cfg=cfg)
     rcfg = load_run_config(cfg, vsp3, args)
     conds = flight_conditions(rcfg)
     cases = load_cases(conds, rcfg, args.cases)
@@ -50,18 +77,28 @@ def main():
         model, fe = load_fe(vsp3, rcfg, args.remesh)
         iyy = float(fe.I[1, 1])
 
-    aero = Aero(vsp3, rcfg, os.cpu_count() or 1, args.rerun_aero)
-    for c in cases:
-        p = maneuvers.trim(aero, c, iyy=iyy)
-        c.update(alpha=p["alpha"], delta_deg=p["delta_deg"], ctrl_key=p["ctrl_key"], capped=p["capped"],
-                 vspaero_mach=p["mach_used"], aero_dir=p["dir"], n_limit=p["fz_unit_q"] * c["q"] / aero.weight)
-        d_str = f", delta {c['delta_deg']:+g} deg" if c["maneuver"] != "balance" else ""
-        print(f"trim {c['name']}: alpha {c['alpha']:g} deg{d_str}, n_limit {c['n_limit']:+.3f}"
-              + (" (capped)" if c["capped"] else ""), flush=True)
+    by_cond = {}
+    for idx, c in enumerate(cases):
+        by_cond.setdefault((c["mach"], c["alt"]), []).append((idx, c))
+    groups = sorted(by_cond.values(), key=lambda g: (g[0][1]["mach"] < 1.0, -g[0][1]["mach"], g[0][1]["alt"]))
+    aero_threads = max(1, args.aero_threads)
+    aero_jobs = max(1, args.aero_jobs if args.aero_jobs is not None else (os.cpu_count() or 1) // aero_threads)
+    workers = min(aero_jobs, len(groups))
+    if workers <= 1:
+        done_groups = [_trim_group(vsp3, rcfg, aero_threads, args.rerun_aero, iyy, [c for _, c in g]) for g in groups]
+    else:
+        with ProcessPoolExecutor(max_workers=workers, initializer=_init_aero_worker, initargs=(mp.Lock(),)) as ex:
+            futs = [ex.submit(_trim_group, vsp3, rcfg, aero_threads, args.rerun_aero, iyy, [c for _, c in g]) for g in groups]
+            done_groups = [f.result() for f in futs]
+    for g, res_group in zip(groups, done_groups):
+        for (idx, _), c_done in zip(g, res_group):
+            cases[idx] = c_done
     if args.aero_only:
         return
 
     from analysis import postprocess as pp
+    cond0_done = (conds[0]["mach"], conds[0]["alt"]) in by_cond
+    aero = Aero(vsp3, rcfg, aero_threads, args.rerun_aero and not cond0_done)
     low_fz = [aero.point(conds[0], a)["fz_unit_q"] for a in rcfg["alpha_start"]]
     if model is None:
         model, fe = load_fe(vsp3, rcfg, args.remesh)

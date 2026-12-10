@@ -11,7 +11,8 @@ import structure_model as sm
 MACH_NUDGES = (0.0, 0.03, -0.03, 0.06, -0.06, 0.1, -0.1)
 MAX_VALID_DCP = 20.0
 REF_CTRL_DEG = 5.0
-AERO_VERSION = 2
+MAX_AERO_TESS_W = 45
+AERO_VERSION = 3
 
 
 def set_inputs(analysis, **vals):
@@ -52,9 +53,10 @@ class Aero:
         self.alpha_start, self.alpha_max = rcfg["alpha_start"], rcfg["alpha_max"]
         self.req_surfaces = maneuvers.req_surfaces(rcfg)
         self.vsp_key = (f"{AERO_VERSION}|{sm.file_md5(vsp3)}|{','.join(self.aero_geoms)}|"
-                        f"{self.s_ref:.6g}|{self.c_ref:.6g}|{self.b_ref:.6g}")
+                        f"{self.s_ref:.6g}|{self.c_ref:.6g}|{self.b_ref:.6g}|w{MAX_AERO_TESS_W}")
         self.v = None
         self.cs_groups = {}
+        self.geom_files = None
         self.done = set()
         self.mach_used = {}
         self.superpose = {}
@@ -96,7 +98,13 @@ class Aero:
         v.ClearVSPModel()
         v.ReadVSPFile(self.vsp3)
         for g in v.FindGeoms():
-            v.SetSetFlag(g, 3, v.GetGeomName(g) in self.aero_geoms)
+            in_aero = v.GetGeomName(g) in self.aero_geoms
+            v.SetSetFlag(g, 3, in_aero)
+            if in_aero:
+                p = sm.parms(g)
+                if "Tess_W" in p and p["Tess_W"] > MAX_AERO_TESS_W:
+                    sm.set_parms(g, Tess_W=MAX_AERO_TESS_W)
+        v.Update()
         if self.req_surfaces and v.GetNumControlSurfaceGroups() == 0:
             v.AutoGroupVSPAEROControlSurfaces()
             v.Update()
@@ -155,7 +163,48 @@ class Aero:
             t0, tag=f" (superposed from {d_ref:+g} deg)", superposed_from_deg=d_ref,
         )
 
+    def _is_supersonic_basis(self, alpha, ctrl):
+        a0, a1 = self.alpha_start
+        if ctrl is None:
+            return abs(alpha - a0) < 1e-6 or abs(alpha - a1) < 1e-6
+        return abs(alpha - a0) < 1e-6 and abs(ctrl[2] - REF_CTRL_DEG) < 1e-6
+
+    def _superpose_linear(self, c, alpha, ctrl, name, d):
+        t0 = time.time()
+        a0, a1 = self.alpha_start
+        p0 = self.point(c, a0, None)
+        with np.load(os.path.join(p0["dir"], "aero.npz")) as a_npz:
+            c0, f0, dcp0 = a_npz["centroid"], a_npz["f"], a_npz["dcp"]
+        f, dcp = f0.copy(), dcp0.copy()
+        mach_used = p0["mach_used"]
+        if abs(alpha - a0) >= 1e-6:
+            pa = self.point(c, a1, None)
+            with np.load(os.path.join(pa["dir"], "aero.npz")) as a_npz:
+                fa, dcpa = a_npz["f"], a_npz["dcp"]
+            if len(fa) != len(f0):
+                raise SystemExit(f"VSPAERO superposition panel count mismatch for {name}: {len(f0)} vs {len(fa)}")
+            sa = (alpha - a0) / (a1 - a0)
+            f += sa * (fa - f0)
+            dcp += sa * (dcpa - dcp0)
+        if ctrl is not None:
+            pd = self.point(c, a0, (ctrl[0], ctrl[1], REF_CTRL_DEG))
+            with np.load(os.path.join(pd["dir"], "aero.npz")) as a_npz:
+                fd, dcpd = a_npz["f"], a_npz["dcp"]
+            if len(fd) != len(f0):
+                raise SystemExit(f"VSPAERO superposition panel count mismatch for {name}: {len(f0)} vs {len(fd)}")
+            sd = ctrl[2] / REF_CTRL_DEG
+            f += sd * (fd - f0)
+            dcp += sd * (dcpd - dcp0)
+            mach_used = pd["mach_used"]
+        sm.reset_dir(d)
+        return self._save_point(
+            d, name, c, mach_used, c0, f, dcp, t0,
+            tag=" (supersonic linear)", superposed_from_deg=REF_CTRL_DEG if ctrl is not None else 0.0,
+        )
+
     def _run(self, c, alpha, ctrl, name, d):
+        if c["mach"] > 1.0 and not self._is_supersonic_basis(alpha, ctrl):
+            return self._superpose_linear(c, alpha, ctrl, name, d)
         if ctrl is not None and (c["mach"], c["alt"], ctrl) in self.superpose:
             return self._superpose(c, alpha, ctrl, self.superpose[(c["mach"], c["alt"], ctrl)], name, d)
         if self.v is None:
@@ -164,9 +213,18 @@ class Aero:
         sm.reset_dir(d)
         t0 = time.time()
         v.SetVSP3FileName(os.path.join(d, "aero.vsp3"))
-        v.SetAnalysisInputDefaults("VSPAEROComputeGeometry")
-        set_inputs("VSPAEROComputeGeometry", GeomSet=-1, ThinGeomSet=3)
-        v.ExecAnalysis("VSPAEROComputeGeometry")
+        if self.geom_files is None:
+            v.SetAnalysisInputDefaults("VSPAEROComputeGeometry")
+            set_inputs("VSPAEROComputeGeometry", GeomSet=-1, ThinGeomSet=3)
+            v.ExecAnalysis("VSPAEROComputeGeometry")
+            self.geom_files = {}
+            for fn in os.listdir(d):
+                with open(os.path.join(d, fn), "rb") as f:
+                    self.geom_files[fn] = f.read()
+        else:
+            for fn, blob in self.geom_files.items():
+                with open(os.path.join(d, fn), "wb") as f:
+                    f.write(blob)
 
         machs = [round(c["mach"] + n, 4) for n in MACH_NUDGES]
         pref = self.mach_used.get(self._mkey(c, ctrl), self.mach_used.get(self._mkey(c, None)))
