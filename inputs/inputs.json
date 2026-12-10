@@ -88,13 +88,12 @@
   },
 
   "sections": {
-    "Wing_Skin_4ply": {
+    "Wing_Skin_3ply": {
       "kind": "laminate",
       "plies": [
+        { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 45 },
         { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 0 },
-        { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 45 },
-        { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 45 },
-        { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 0 }
+        { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 45 }
       ]
     },
     "Fuse_Skin": {
@@ -135,6 +134,20 @@
         { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
         { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
         { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 45 }
+      ]
+    },
+    "Wing_Hinge_Web": {
+      "kind": "laminate",
+      "plies": [
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 45 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 45 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "Foam_PMI_71", "t_mm": 4.00, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 45 },
         { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 45 }
       ]
     },
@@ -194,7 +207,7 @@
   "structures": {
     "wing": {
       "mesh": { "base_len_m": 0.020, "min_len_m": 0.003, "max_gap_m": 0.0010, "grow_ratio": 1.3 },
-      "skin": "Wing_Skin_4ply",
+      "skin": "Wing_Skin_3ply",
       "root_trim": { "pos_m": 0.070 },
       "cutouts": [
         { "name": "Elevon_Cutout", "eta_start": 0.4334, "eta_end": 0.9391, "chord_frac": 0.25, "edge": "trailing" }
@@ -203,7 +216,7 @@
         { "name": "Spar_c0.20", "x_over_c": 0.20, "eta_start": 0.1264, "eta_end": 0.5600, "section": "Wing_Spar_Heavy" },
         { "name": "Spar_c0.40", "x_over_c": 0.40, "eta_start": 0.1264, "eta_end": 0.9500, "section": "Wing_Spar_Heavy2" },
         { "name": "Spar_c0.68", "points": [[0.1264, 0.68], [0.3668, 0.77], [0.4244, 0.75]], "section": "Wing_Spar_Heavy" },
-        { "name": "Hinge_Web",  "x_over_c": 0.75, "eta_start": 0.4244, "eta_end": 0.9482, "section": "Wing_Spar_Heavy" }
+        { "name": "Hinge_Web",  "x_over_c": 0.75, "eta_start": 0.4244, "eta_end": 0.9482, "section": "Wing_Hinge_Web" }
       ],
       "ribs": {
         "section": "Wing_Rib_Heavy",
