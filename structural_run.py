@@ -127,12 +127,21 @@ def main():
     pp.summary_plots(rows, out)
     pp.vn_plot(rows, low_fz, aero.weight, rcfg, conds, out)
     if args.plots != "none":
-        pick = rows if args.plots == "all" else sorted(rows, key=lambda r: -r["max_FI"])[:3]
+        if args.plots == "all":
+            pick = rows
+        else:
+            by_man = {}
+            for r in rows:
+                by_man.setdefault(r["maneuver"], []).append(r)
+            pick = [r for m in sorted(by_man, key=lambda k: maneuvers.MANEUVER_ORDER.get(k, 99))
+                    for r in sorted(by_man[m], key=lambda x: -x["max_FI"])[:3]]
+        cases_out = os.path.join(out, "cases")
+        sm.reset_dir(cases_out)
         for r in pick:
             c = next(c for c in cases if c["name"] == r["case"])
             with np.load(os.path.join(fea_dir, "cases", c["name"], "result.npz")) as npz_data:
                 data = dict(npz_data)
-            case_dir = os.path.join(out, "cases", c["name"])
+            case_dir = os.path.join(cases_out, c["name"])
             pp.case_plots(fe, c, r, data, case_dir, max(x["max_U_mm"] for x in rows) / 1e3)
             pp.write_vtu(fe, groups, data, os.path.join(case_dir, f"{c['name']}.vtu"))
     print(f"results in {out}")

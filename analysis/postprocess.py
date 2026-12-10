@@ -328,6 +328,13 @@ def write_summary(rows, fe, rcfg, out):
     for g in [k for k in keys if k.startswith("FI ")]:
         r = max(rows, key=lambda r: r[g])
         L.append(f"  {g[3:]:28s} FI {r[g]:8.4f}  ({r['case']})")
+    L.extend(["", "Top 3 worst per maneuver"])
+    by_man = {}
+    for r in rows:
+        by_man.setdefault(r["maneuver"], []).append(r)
+    for m in sorted(by_man, key=lambda k: maneuvers.MANEUVER_ORDER.get(k, 99)):
+        for r in sorted(by_man[m], key=lambda x: -x["max_FI"])[:3]:
+            L.append(f"  {m:12s} {r['case']:28s} FI {r['max_FI']:8.4f}  ({r['max_FI_group']} at {r['max_FI_at']})")
     worst = max(rows, key=lambda r: r["max_FI"])
     L.append(f"Overall worst: {worst['case']} FI {worst['max_FI']} in {worst['max_FI_group']} at {worst['max_FI_at']}")
     text = "\n".join(L) + "\n"
