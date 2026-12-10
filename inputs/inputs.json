@@ -19,7 +19,8 @@
     "roll": {
       "surface": "elevon",
       "load_factors": [0.0, 4.0],
-      "deflection_schedule": [[0.4, 20.0], [0.9, 12.0], [1.5, 8.0]]
+      "p_dot_rad_s2": 100.0,
+      "deflection_max_deg": 20.0
     },
     "pitch_check": {
       "surface": "elevon",
@@ -147,6 +148,15 @@
         { "material": "CF_Woven",    "t_mm": 0.22, "angle_deg": 45 }
       ]
     },
+    "Wing_Rib_Solid": {
+      "kind": "laminate",
+      "plies": [
+        { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 45 },
+        { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 0 },
+        { "material": "CF_Woven", "t_mm": 0.22, "angle_deg": 45 }
+      ]
+    },
     "Fin_Web": {
       "kind": "laminate",
       "plies": [
@@ -204,8 +214,8 @@
           { "pos_m": 0.235 },
           { "pos_m": 0.310, "x_over_c_end": 0.75 },
           { "pos_m": 0.380, "x_over_c_end": 0.75 },
-          { "pos_m": 0.450, "x_over_c_end": 0.75 },
-          { "pos_m": 0.525 }
+          { "pos_m": 0.450, "x_over_c_end": 0.75, "section": "Wing_Rib_Solid" },
+          { "pos_m": 0.525, "section": "Wing_Rib_Solid" }
         ]
       }
     },

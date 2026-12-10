@@ -16,8 +16,15 @@ def all_cases(conds, rcfg):
     return [c for m in MANEUVERS for c in m.cases(conds, rcfg)]
 
 
-def needs_iyy(cases):
-    return any(c["maneuver"] == pitch_check.NAME and c["q_dot_target"] is not None for c in cases)
+def needs_inertia(cases):
+    return any(
+        (c["maneuver"] == pitch_check.NAME and c["q_dot_target"] is not None)
+        or (c["maneuver"] == roll.NAME and c["p_dot_target"] is not None)
+        for c in cases
+    )
+
+
+needs_iyy = needs_inertia
 
 
 def req_surfaces(rcfg):

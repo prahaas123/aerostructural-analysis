@@ -28,14 +28,14 @@ def _init_aero_worker(lock):
         sm.vsp()
 
 
-def _trim_group(vsp3, rcfg, threads, rerun, iyy, group):
+def _trim_group(vsp3, rcfg, threads, rerun, ixx, iyy, group):
     orig_cwd = os.getcwd()
     with tempfile.TemporaryDirectory(prefix="vspaero_worker_") as tmp:
         os.chdir(tmp)
         try:
             aero = Aero(vsp3, rcfg, threads, rerun)
             for c in group:
-                p = maneuvers.trim(aero, c, iyy=iyy)
+                p = maneuvers.trim(aero, c, ixx=ixx, iyy=iyy)
                 c.update(alpha=p["alpha"], delta_deg=p["delta_deg"], ctrl_key=p["ctrl_key"], capped=p["capped"],
                          vspaero_mach=p["mach_used"], aero_dir=p["dir"], n_limit=p["fz_unit_q"] * c["q"] / aero.weight)
                 d_str = f", delta {c['delta_deg']:+g} deg" if c["maneuver"] != "balance" else ""
@@ -72,10 +72,10 @@ def main():
     conds = flight_conditions(rcfg)
     cases = load_cases(conds, rcfg, args.cases)
 
-    model = fe = iyy = None
-    if maneuvers.needs_iyy(cases):
+    model = fe = ixx = iyy = None
+    if maneuvers.needs_inertia(cases):
         model, fe = load_fe(vsp3, rcfg, args.remesh)
-        iyy = float(fe.I[1, 1])
+        ixx, iyy = float(fe.I[0, 0]), float(fe.I[1, 1])
 
     by_cond = {}
     for idx, c in enumerate(cases):
@@ -85,10 +85,10 @@ def main():
     aero_jobs = max(1, args.aero_jobs if args.aero_jobs is not None else (os.cpu_count() or 1) // aero_threads)
     workers = min(aero_jobs, len(groups))
     if workers <= 1:
-        done_groups = [_trim_group(vsp3, rcfg, aero_threads, args.rerun_aero, iyy, [c for _, c in g]) for g in groups]
+        done_groups = [_trim_group(vsp3, rcfg, aero_threads, args.rerun_aero, ixx, iyy, [c for _, c in g]) for g in groups]
     else:
         with ProcessPoolExecutor(max_workers=workers, initializer=_init_aero_worker, initargs=(mp.Lock(),)) as ex:
-            futs = [ex.submit(_trim_group, vsp3, rcfg, aero_threads, args.rerun_aero, iyy, [c for _, c in g]) for g in groups]
+            futs = [ex.submit(_trim_group, vsp3, rcfg, aero_threads, args.rerun_aero, ixx, iyy, [c for _, c in g]) for g in groups]
             done_groups = [f.result() for f in futs]
     for g, res_group in zip(groups, done_groups):
         for (idx, _), c_done in zip(g, res_group):

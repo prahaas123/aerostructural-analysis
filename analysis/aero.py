@@ -86,12 +86,15 @@ class Aero:
             if res.get("vsp_key") == self.vsp_key and (
                 res.get("superposed_from_deg") is not None or res["max_dcp"] <= MAX_VALID_DCP
             ):
+                if "mx0_unit_q" not in res:
+                    with np.load(npz) as a_npz:
+                        res["mx0_unit_q"] = float(np.cross(a_npz["centroid"], a_npz["f"]).sum(axis=0)[0])
                 self.mach_used.setdefault(mkey, res["mach_used"])
-                return dict(res, alpha=alpha, dir=d, my_unit_q=self._my_at_cg(res))
+                return dict(res, alpha=alpha, dir=d, mx_unit_q=res["mx0_unit_q"], my_unit_q=self._my_at_cg(res))
         res = self._run(c, alpha, ctrl, name, d)
         self.done.add(name)
         self.mach_used.setdefault(mkey, res["mach_used"])
-        return dict(res, alpha=alpha, dir=d, my_unit_q=self._my_at_cg(res))
+        return dict(res, alpha=alpha, dir=d, mx_unit_q=res["mx0_unit_q"], my_unit_q=self._my_at_cg(res))
 
     def _init_vsp(self):
         v = sm.vsp()
@@ -131,10 +134,12 @@ class Aero:
 
     def _save_point(self, d, name, c, mach_used, centroid, f, dcp, t0, tag="", **extra):
         np.savez(os.path.join(d, "aero.npz"), centroid=centroid, f=f, dcp=dcp)
+        m0 = np.cross(centroid, f).sum(axis=0)
         res = dict(
             vsp_key=self.vsp_key, mach_used=mach_used,
             fz_unit_q=float(f[:, 2].sum()),
-            my0_unit_q=float(np.cross(centroid, f).sum(axis=0)[1]),
+            mx0_unit_q=float(m0[0]),
+            my0_unit_q=float(m0[1]),
             max_dcp=round(float(np.max(np.abs(dcp))), 3),
             seconds=round(time.time() - t0, 1),
             **extra,
