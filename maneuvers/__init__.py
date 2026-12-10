@@ -1,7 +1,7 @@
-from maneuvers import balance, pitch_check, roll
+from maneuvers import balance, pitch_check, roll, sideslip
 from maneuvers.balance import case_name, ctrl_tag
 
-MANEUVERS = (balance, roll, pitch_check)
+MANEUVERS = (balance, roll, pitch_check, sideslip)
 MANEUVER_ORDER = {m.NAME: i for i, m in enumerate(MANEUVERS)}
 _TRIMMERS = {m.NAME: m.trim for m in MANEUVERS}
 

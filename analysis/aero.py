@@ -11,6 +11,7 @@ import structure_model as sm
 MACH_NUDGES = (0.0, 0.03, -0.03, 0.06, -0.06, 0.1, -0.1)
 MAX_VALID_DCP = 20.0
 REF_CTRL_DEG = 5.0
+REF_BETA_DEG = 5.0
 MAX_AERO_TESS_W = 45
 AERO_VERSION = 4
 
@@ -81,18 +82,23 @@ class Aero:
         return (c["mach"], c["alt"], ctrl[1] if ctrl else None)
 
     @staticmethod
-    def _point_name(c, alpha, ctrl):
+    def _point_name(c, alpha, ctrl, beta=0.0):
         name = maneuvers.case_name(c, f"a{alpha:g}")
-        return name if ctrl is None else f"{name}_{maneuvers.ctrl_tag(ctrl)}"
+        if ctrl is not None:
+            name = f"{name}_{maneuvers.ctrl_tag(ctrl)}"
+        if abs(beta) >= 1e-6:
+            name = f"{name}_b{beta:+g}"
+        return name
 
     def _my_at_cg(self, res):
         return res["my0_unit_q"] + self.cg_x * res["fz_unit_q"]
 
-    def point(self, c, alpha, ctrl=None):
+    def point(self, c, alpha, ctrl=None, beta=0.0):
         if ctrl is not None and abs(ctrl[2]) < 1e-6:
             ctrl = None
+        beta = 0.0 if abs(beta) < 1e-6 else round(float(beta), 3)
         mkey = self._mkey(c, ctrl)
-        name = self._point_name(c, alpha, ctrl)
+        name = self._point_name(c, alpha, ctrl, beta)
         d = os.path.join(sm.WORK, "vspaero", name)
         info = os.path.join(d, "aero.json")
         npz = os.path.join(d, "aero.npz")
@@ -105,11 +111,11 @@ class Aero:
                     with np.load(npz) as a_npz:
                         res["mx0_unit_q"] = float(np.cross(a_npz["centroid"], a_npz["f"]).sum(axis=0)[0])
                 self.mach_used.setdefault(mkey, res["mach_used"])
-                return dict(res, alpha=alpha, dir=d, mx_unit_q=res["mx0_unit_q"], my_unit_q=self._my_at_cg(res))
-        res = self._run(c, alpha, ctrl, name, d)
+                return dict(res, alpha=alpha, beta=beta, dir=d, mx_unit_q=res["mx0_unit_q"], my_unit_q=self._my_at_cg(res))
+        res = self._run(c, alpha, ctrl, beta, name, d)
         self.done.add(name)
         self.mach_used.setdefault(mkey, res["mach_used"])
-        return dict(res, alpha=alpha, dir=d, mx_unit_q=res["mx0_unit_q"], my_unit_q=self._my_at_cg(res))
+        return dict(res, alpha=alpha, beta=beta, dir=d, mx_unit_q=res["mx0_unit_q"], my_unit_q=self._my_at_cg(res))
 
     def _init_vsp(self):
         v = sm.vsp()
@@ -162,8 +168,10 @@ class Aero:
             **extra,
         )
         sm.write_json(os.path.join(d, "aero.json"), res)
+        fy_n = res["fy_unit_q"] * c["q"]
+        fy_str = f", Fy {fy_n:+8.1f} N" if abs(fy_n) > 1.0 else ""
         print(f"VSPAERO {name}: Mach {mach_used}{tag}, "
-              f"Fz {res['fz_unit_q'] * c['q']:9.1f} N, n {res['fz_unit_q'] * c['q'] / self.weight:+.3f}, "
+              f"Fz {res['fz_unit_q'] * c['q']:9.1f} N{fy_str}, n {res['fz_unit_q'] * c['q'] / self.weight:+.3f}, "
               f"{res['seconds']} s", flush=True)
         return res
 
@@ -185,22 +193,24 @@ class Aero:
             t0, tag=f" (superposed from {d_ref:+g} deg)", superposed_from_deg=d_ref,
         )
 
-    def _is_supersonic_basis(self, alpha, ctrl):
+    def _is_supersonic_basis(self, alpha, ctrl, beta=0.0):
         a0, a1 = self.alpha_start
+        if abs(beta) >= 1e-6:
+            return ctrl is None and abs(alpha - a0) < 1e-6 and abs(beta - REF_BETA_DEG) < 1e-6
         if ctrl is None:
             return abs(alpha - a0) < 1e-6 or abs(alpha - a1) < 1e-6
         return abs(alpha - a0) < 1e-6 and abs(ctrl[2] - REF_CTRL_DEG) < 1e-6
 
-    def _superpose_linear(self, c, alpha, ctrl, name, d):
+    def _superpose_linear(self, c, alpha, ctrl, beta, name, d):
         t0 = time.time()
         a0, a1 = self.alpha_start
-        p0 = self.point(c, a0, None)
+        p0 = self.point(c, a0, None, 0.0)
         with np.load(os.path.join(p0["dir"], "aero.npz")) as a_npz:
             c0, f0, dcp0, g0 = a_npz["centroid"], a_npz["f"], a_npz["dcp"], a_npz["geom"]
         f, dcp = f0.copy(), dcp0.copy()
         mach_used = p0["mach_used"]
         if abs(alpha - a0) >= 1e-6:
-            pa = self.point(c, a1, None)
+            pa = self.point(c, a1, None, 0.0)
             with np.load(os.path.join(pa["dir"], "aero.npz")) as a_npz:
                 fa, dcpa = a_npz["f"], a_npz["dcp"]
             if len(fa) != len(f0):
@@ -209,7 +219,7 @@ class Aero:
             f += sa * (fa - f0)
             dcp += sa * (dcpa - dcp0)
         if ctrl is not None:
-            pd = self.point(c, a0, (ctrl[0], ctrl[1], REF_CTRL_DEG))
+            pd = self.point(c, a0, (ctrl[0], ctrl[1], REF_CTRL_DEG), 0.0)
             with np.load(os.path.join(pd["dir"], "aero.npz")) as a_npz:
                 fd, dcpd = a_npz["f"], a_npz["dcp"]
             if len(fd) != len(f0):
@@ -218,16 +228,27 @@ class Aero:
             f += sd * (fd - f0)
             dcp += sd * (dcpd - dcp0)
             mach_used = pd["mach_used"]
+        if abs(beta) >= 1e-6:
+            pb = self.point(c, a0, None, REF_BETA_DEG)
+            with np.load(os.path.join(pb["dir"], "aero.npz")) as a_npz:
+                fb, dcpb = a_npz["f"], a_npz["dcp"]
+            if len(fb) != len(f0):
+                raise SystemExit(f"VSPAERO superposition panel count mismatch for {name}: {len(f0)} vs {len(fb)}")
+            sb = beta / REF_BETA_DEG
+            f += sb * (fb - f0)
+            dcp += sb * (dcpb - dcp0)
+            mach_used = pb["mach_used"]
         sm.reset_dir(d)
+        ref_deg = REF_CTRL_DEG if ctrl is not None else (REF_BETA_DEG if abs(beta) >= 1e-6 else 0.0)
         return self._save_point(
             d, name, c, mach_used, c0, f, dcp, g0, t0,
-            tag=" (supersonic linear)", superposed_from_deg=REF_CTRL_DEG if ctrl is not None else 0.0,
+            tag=" (supersonic linear)", superposed_from_deg=ref_deg,
         )
 
-    def _run(self, c, alpha, ctrl, name, d):
-        if c["mach"] > 1.0 and not self._is_supersonic_basis(alpha, ctrl):
-            return self._superpose_linear(c, alpha, ctrl, name, d)
-        if ctrl is not None and (c["mach"], c["alt"], ctrl) in self.superpose:
+    def _run(self, c, alpha, ctrl, beta, name, d):
+        if c["mach"] > 1.0 and not self._is_supersonic_basis(alpha, ctrl, beta):
+            return self._superpose_linear(c, alpha, ctrl, beta, name, d)
+        if ctrl is not None and abs(beta) < 1e-6 and (c["mach"], c["alt"], ctrl) in self.superpose:
             return self._superpose(c, alpha, ctrl, self.superpose[(c["mach"], c["alt"], ctrl)], name, d)
         if self.v is None:
             self._init_vsp()
@@ -264,7 +285,7 @@ class Aero:
             set_inputs("VSPAEROSweep", GeomSet=-1, ThinGeomSet=3, RefFlag=0,
                        Sref=self.s_ref, cref=self.c_ref, bref=self.b_ref, Xcg=self.cg_x,
                        MachStart=mach, MachNpts=1, Machref=mach, AlphaStart=alpha, AlphaNpts=1,
-                       BetaStart=0.0, BetaNpts=1, ReCref=c["re"], NCPU=self.threads,
+                       BetaStart=float(beta), BetaNpts=1, ReCref=c["re"], NCPU=self.threads,
                        WakeNumIter=1 if mach > 1 else 3, FixedWakeFlag=1 if mach > 1 else 0,
                        RedirectFile=os.path.join(d, "vspaero.log"), **{"2DFEMFlag": 1})
             self._apply_controls(ctrl)

@@ -84,7 +84,7 @@ def load_run_config(cfg, vsp3_path, args):
         alpha_start=tuple(float(a) for a in ld.get("alpha_start_deg", [0.0, 2.0])),
         s_ref=s_ref, c_ref=c_ref, b_ref=b_ref,
         bodies=bodies, aero_geoms=aero_geoms,
-        roll=ld.get("roll"), pitch_check=ld.get("pitch_check"),
+        roll=ld.get("roll"), pitch_check=ld.get("pitch_check"), sideslip=ld.get("sideslip"),
         strength=build_strength_table(cfg["materials"]),
         flight_conditions=cfg["flight_conditions"],
     )
@@ -117,7 +117,7 @@ def load_cases(conds, rcfg, selection):
     cases = maneuvers.all_cases(conds, rcfg)
     if selection == "all":
         return cases
-    alias = {"sym": "balance", "pitch": "pitch_check"}
+    alias = {"sym": "balance", "pitch": "pitch_check", "yaw": "sideslip", "rudder": "sideslip", "beta": "sideslip"}
     keys = {alias.get(k, k) for k in selection.split(",")}
     out = [c for c in cases if c["name"] in keys or f"M{c['mach']:g}" in keys or c["maneuver"] in keys]
     if not out:

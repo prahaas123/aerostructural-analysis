@@ -67,6 +67,7 @@ Path to the OML-only OpenVSP `.vsp3` file (relative to `inputs.json`, or absolut
 | `alpha_start_deg` | Optional | `[0.0, 2.0]` | Two starting angles of attack (deg) used by the secant trim solver. |
 | `roll` | Optional | `null` | Asymmetric rolling maneuver using an `SS_CONTROL` subsurface (`elevon`, `aileron`, `elevator`, or `rudder`) in `model.vsp3`: `{ "surface": "elevon", "load_factors": [0.0, 4.0], "deflection_deg": 15.0 }` or `"deflection_schedule": [[mach, deg], ...]`. |
 | `pitch_check` | Optional | `null` | Longitudinal pitch-check maneuver using an `SS_CONTROL` subsurface: `{ "surface": "elevon", "deflection_max_deg": 25.0, "cases": [{ "name": "pitch_up", "n": 1.0, "q_dot_rad_s2": 10.0 }] }` (each case accepts `q_dot_rad_s2` or fixed `deflection_deg`). |
+| `sideslip` | Optional | `null` | Lateral sideslip / yaw maneuver for fixed vertical tails (no rudder): `{ "load_factors": [1.0], "gust_eas_m_s": 15.24, "beta_max_deg": 15.0 }`, or constant `"beta_deg": 10.0`, or `"beta_schedule": [[mach, deg], ...]`. |
 
 ---
 

@@ -36,10 +36,12 @@ def _trim_group(vsp3, rcfg, threads, rerun, ixx, iyy, group):
             aero = Aero(vsp3, rcfg, threads, rerun)
             for c in group:
                 p = maneuvers.trim(aero, c, ixx=ixx, iyy=iyy)
-                c.update(alpha=p["alpha"], delta_deg=p["delta_deg"], ctrl_key=p["ctrl_key"], capped=p["capped"],
-                         vspaero_mach=p["mach_used"], aero_dir=p["dir"], n_limit=p["fz_unit_q"] * c["q"] / aero.weight)
-                d_str = f", delta {c['delta_deg']:+g} deg" if c["maneuver"] != "balance" else ""
-                print(f"trim {c['name']}: alpha {c['alpha']:g} deg{d_str}, n_limit {c['n_limit']:+.3f}"
+                c.update(alpha=p["alpha"], beta=p.get("beta", 0.0), delta_deg=p["delta_deg"], ctrl_key=p["ctrl_key"],
+                         capped=p["capped"], vspaero_mach=p["mach_used"], aero_dir=p["dir"],
+                         n_limit=p["fz_unit_q"] * c["q"] / aero.weight)
+                b_str = f", beta {c['beta']:+g} deg" if abs(c["beta"]) > 1e-6 else ""
+                d_str = f", delta {c['delta_deg']:+g} deg" if c["maneuver"] in ("roll", "pitch_check") else ""
+                print(f"trim {c['name']}: alpha {c['alpha']:g} deg{b_str}{d_str}, n_limit {c['n_limit']:+.3f}"
                       + (" (capped)" if c["capped"] else ""), flush=True)
             return group
         finally:
@@ -113,7 +115,7 @@ def main():
     def job(c):
         with np.load(os.path.join(c["aero_dir"], "aero.npz")) as a:
             data, meta = run_case(fe, c, a, rcfg, args.threads, args.rerun_fea,
-                                  f"{key}|{c['alpha']}|{c['vspaero_mach']}|{c['ctrl_key']}")
+                                  f"{key}|{c['alpha']}|{c['beta']}|{c['vspaero_mach']}|{c['ctrl_key']}")
         r = pp.evaluate(fe, c, groups, data, meta)
         print(f"FEA {c['name']}: max FI {r['max_FI']:.3f} ({r['max_FI_group']}){pp.tip_summary(r, '.2f')}, n_ult {r['n_ult']}", flush=True)
         return r

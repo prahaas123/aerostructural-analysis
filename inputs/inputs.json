@@ -28,6 +28,11 @@
         { "name": "pitch_up",   "n": 1.0,  "q_dot_rad_s2": 10.0 },
         { "name": "pitch_chk",  "n": 6.0,  "q_dot_rad_s2": -10.0 }
       ]
+    },
+    "sideslip": {
+      "load_factors": [1.0],
+      "gust_eas_m_s": 15.24,
+      "beta_max_deg": 15.0
     }
   },
 

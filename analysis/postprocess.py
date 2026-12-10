@@ -34,7 +34,7 @@ def evaluate(fe, case, groups, r, meta):
     acc = meta["alpha_acc"]
     res = dict(case=case["name"], maneuver=case["maneuver"], mach=case["mach"], alt_km=case["alt"] / 1000,
                q_Pa=round(case["q"], 1), vspaero_mach=case["vspaero_mach"], alpha=case["alpha"],
-               delta_deg=case["delta_deg"], alpha_capped=case["capped"], n_target=case["n_target"],
+               beta=case.get("beta", 0.0), delta_deg=case["delta_deg"], alpha_capped=case["capped"], n_target=case["n_target"],
                n_limit=round(case["n_limit"], 3), vspaero_Fz_N=round(meta["fz"], 2),
                fos=meta["fos"], applied_aero_Fy_N=round(float(Fa[:, 1].sum()), 2),
                applied_aero_Fz_N=round(float(Fa[:, 2].sum()), 2), n_ult=round(meta["n_z"], 3),
@@ -255,6 +255,7 @@ def vn_plot(rows, low_fz, weight, rcfg, conds, out):
         ((maneuver == "balance") & capped, "s", "alpha-capped case (stall-limited)"),
         (maneuver == "roll", "^", "rolling maneuver"),
         (maneuver == "pitch_check", "D", "pitch check maneuver"),
+        (maneuver == "sideslip", "v", "sideslip / yaw maneuver"),
     ]
     sc = plt.cm.ScalarMappable(norm=matplotlib.colors.Normalize(-0.25, 1.0), cmap=cmap)
     for mask, marker, label in specs:
@@ -280,7 +281,7 @@ def vn_plot(rows, low_fz, weight, rcfg, conds, out):
             else:
                 last_x[level] = eas[i]
             sgn = 1 if n[i] >= 0 else -1
-            mtag = " roll" if rows[i]["maneuver"] == "roll" else ""
+            mtag = " roll" if rows[i]["maneuver"] == "roll" else (" yaw" if rows[i]["maneuver"] == "sideslip" else "")
             ax.annotate(f"M{rows[i]['mach']:g}{mtag}\nFI {fi[i]:.2f}", (eas[i], n[i]), xytext=(0, sgn * (10 + 24 * level)),
                         textcoords="offset points", ha="center", va="bottom" if sgn > 0 else "top", fontsize=7,
                         color="#b00000" if fi[i] >= 1.0 else "0.2",
@@ -313,7 +314,7 @@ def write_summary(rows, fe, rcfg, out):
     tie_str = (f"{len(fe.ties)} nodes (surface gap median {1e3 * np.median(fe.tie_gap):.2f} mm, max {1e3 * fe.tie_gap.max():.2f} mm)"
                if len(fe.tie_gap) else "0 nodes")
     tip_cols = [k for k in keys if k.endswith(("_tip_dz_mm", "_tip_R_dz_mm", "_tip_L_dz_mm", "_tip_mm"))]
-    hdr = ["case", "maneuver", "vspaero_mach", "alpha", "delta_deg", "alpha_capped", "n_limit", "vspaero_Fz_N",
+    hdr = ["case", "maneuver", "vspaero_mach", "alpha", "beta", "delta_deg", "alpha_capped", "n_limit", "vspaero_Fz_N",
            "applied_aero_Fy_N", "applied_aero_Fz_N", "n_ult", "p_dot_rad_s2", "q_dot_rad_s2", "r_dot_rad_s2",
            *tip_cols, "max_U_mm", "max_FI", "max_FI_group", "max_FI_face", "max_FI_core", "max_FI_beam",
            "max_FI_raw", "reaction_max_N"]

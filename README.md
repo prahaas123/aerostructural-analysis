@@ -6,7 +6,7 @@
 - `inputs/inputs.json`: configuration defining flight conditions (Mach and altitude), aircraft mass/CG/reference geometry, limit load factors, body-to-geom mapping (fuselage, wing, htail, vtail, etc.), materials and allowables, shell/laminate/beam/rib/spar cross-sections, and internal structure layout. See `inputs/input_guide.md` for full documentation.
 - `build_structure.py`: reads `inputs/model.vsp3` and `inputs/inputs.json`, builds all OpenVSP FEA materials, properties, structures, spars, ribs, bulkheads, frames, longerons, root trims, and cutouts, and writes `work/model_structure.vsp3` (automatically invoked when `inputs/inputs.json` or `inputs/model.vsp3` changes).
 - `structure_model.py`: shared mesh/model layer. Meshes every FEA structure in OpenVSP using high-order S6 shells and B32R beams (cached in `work/mesh/`), merges the meshes, and computes element areas, masses, and lumped nodal masses.
-- `maneuvers/`: maneuver definitions (`balance.py`, `roll.py`, `pitch_check.py`) that generate flight cases and trim AoA / control surface deflections.
+- `maneuvers/`: maneuver definitions (`balance.py`, `roll.py`, `pitch_check.py`, `sideslip.py`) that generate flight cases and trim AoA / control surface deflections.
 - `analysis/`: modular pipeline stages (`config.py`, `aero.py`, `fe_model.py`, `calculix.py`, `postprocess.py`) handling flight conditions, VSPAERO execution, FE ties/slivers/inertia relief, CalculiX solving & failure criteria, and reporting/plotting.
 - `mass_properties.py`: structural mass, CG and inertia from `inputs/inputs.json`, with breakdowns by structure, part type, part, material, and layup/beam section. Writes `results/mass_properties.txt`.
 - `structural_run.py`: CLI orchestrator that builds/meshes the structure, runs VSPAERO loads across configured maneuvers, solves CalculiX FEA, and writes reports/plots.
@@ -16,7 +16,7 @@ Python 3.13 is required, because OpenVSP 3.57.1 does not load under 3.14. Run fr
 ```text
 py -3.13 build_structure.py [--inputs inputs/inputs.json] [--model inputs/model.vsp3] [--out work/model_structure.vsp3]
 py -3.13 mass_properties.py [--inputs inputs/inputs.json] [--mtow 20] [--rebuild] [--remesh]
-py -3.13 structural_run.py [--inputs inputs/inputs.json] [--cases all|M1.2|M1.2_n+6_h11|sym|roll|pitch,...]
+py -3.13 structural_run.py [--inputs inputs/inputs.json] [--cases all|M1.2|M1.2_n+6_h11|sym|roll|pitch|yaw,...]
                            [--fos 1.5] [--mtow 20] [--cg-x 0.755] [--jobs 3] [--threads 4]
                            [--plots critical|all|none] [--aero-only] [--rebuild] [--rerun-aero] [--rerun-fea] [--remesh]
 ```
@@ -64,5 +64,5 @@ Both `mass_properties.py` and `structural_run.py` automatically rebuild `work/mo
 
 ## Limitations
 
-- **Loads:** the fin carries no aero load (side-slip and rudder cases are not modelled), and VSPAERO is linear (no shock or separation effects).
+- **Loads:** VSPAERO is linear (no shock or separation effects), and rudder deflection is not modelled (lateral fin loads come from sideslip $\beta$ when `vtail.aero` and `loads.sideslip` are enabled).
 - **Not checked:** buckling of skins and webs, and joint and fastener strength. Stresses at the wing-fuselage ties are local and depend on how the joint is idealised.
