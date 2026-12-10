@@ -269,12 +269,16 @@ def vn_plot(rows, low_fz, weight, rcfg, conds, out):
             mkey = rows[i]["mach"]
             if mkey not in by_mach or fi[i] > fi[by_mach[mkey]]:
                 by_mach[mkey] = i
-        prev, level = -1e9, 0
+        last_x = []
+        min_dx = 0.06 * vmax
         for i in sorted(by_mach.values(), key=lambda idx: eas[idx]):
-            level = (level + 1) % 3 if eas[i] - prev < 10 else 0
-            prev = eas[i]
+            level = next((lv for lv, lx in enumerate(last_x) if eas[i] - lx >= min_dx), len(last_x))
+            if level == len(last_x):
+                last_x.append(eas[i])
+            else:
+                last_x[level] = eas[i]
             sgn = 1 if n[i] >= 0 else -1
-            mtag = "" if rows[i]["maneuver"] == "balance" else f" {rows[i]['maneuver']}"
+            mtag = " roll" if rows[i]["maneuver"] == "roll" else ""
             ax.annotate(f"M{rows[i]['mach']:g}{mtag}\nFI {fi[i]:.2f}", (eas[i], n[i]), xytext=(0, sgn * (10 + 24 * level)),
                         textcoords="offset points", ha="center", va="bottom" if sgn > 0 else "top", fontsize=7,
                         color="#b00000" if fi[i] >= 1.0 else "0.2",
